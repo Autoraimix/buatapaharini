@@ -30,6 +30,10 @@ import { ConfirmDialog } from './ActionModals';
 
 const CAMERA_OPTIONS = ['push-in', 'pull-out', 'pan-left', 'pan-right', 'pan-up'];
 
+const CREDITS_PER_CLIP = 10;
+const CLIP_RULES =
+  'Handmade paper-craft diorama with a stop-motion feel. Keep every figure exactly as in the first frame, seen from the same angle; nobody turns toward the camera and no face is ever shown. No new people, no text, no scene cut.';
+
 async function apiFetch(url, opts = {}) {
   const token = getStoredToken();
   const isFormData = opts.body instanceof FormData;
@@ -70,6 +74,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   // Chrome extension bridge state
   const [extReady, setExtReady] = useState(false);
   const [extVersion, setExtVersion] = useState('');
+  const [extHasFlow, setExtHasFlow] = useState(false);
 
   // Editable project fields
   const [title, setTitle] = useState('');
@@ -91,6 +96,11 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   const [genScriptMsg, setGenScriptMsg] = useState('');
   const [genImgBusy, setGenImgBusy] = useState(false);
   const [genImgMsg, setGenImgMsg] = useState('');
+  const [clipMsg, setClipMsg] = useState(''); // non-empty while Flow clips are being made
+  const [clipTargets, setClipTargets] = useState(null); // shot ids waiting for the credit confirmation
+  const stopClipsRef = useRef(false);
+  const flowProjectUrls = useRef({}); // one Flow project per episode, per visit
+  const openProjectId = useRef(null);
   const [syncingRemotion, setSyncingRemotion] = useState(false);
   const [syncSummary, setSyncSummary] = useState(null);
   const [imgBust, setImgBust] = useState(Date.now());
@@ -104,6 +114,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   const [uploadingBgm, setUploadingBgm] = useState(false);
 
   const pollTimerRef = useRef(null);
+  openProjectId.current = project?.id ?? null;
 
   // Ping BuatApaHarini Chrome Extension bridge
   useEffect(() => {
@@ -112,6 +123,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
       if (ev.source !== window || !ev.data || ev.data.type !== 'BAH_EXTENSION_PONG') return;
       setExtReady(true);
       setExtVersion(ev.data.version || '');
+      setExtHasFlow(Boolean(ev.data.capabilities?.includes('flow-video')));
     };
     window.addEventListener('message', onMsg);
     window.postMessage({ type: 'BAH_EXTENSION_PING', requestId: reqId }, '*');
@@ -373,6 +385,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   }
 
   async function handleGenerateStoryboard(engine = 'gemini-extension') {
+    if (clipsBusy()) return;
     if (!project?.id) return;
     if (!rawStory.trim()) {
       onStatusBanner?.({ type: 'error', text: 'Sila tampal teks cerita atau topik kisah dahulu.' });
@@ -475,6 +488,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   }
 
   async function handleGenerateVisuals(targetShotIds = null) {
+    if (clipsBusy()) return;
     if (!project?.id) return;
     if (!extReady) {
       onStatusBanner?.({
@@ -564,7 +578,106 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
     }
   }
 
+  // Leaving this screen ends the run after the current clip, since its Stop button is gone
+  useEffect(() => () => { stopClipsRef.current = true; }, []);
+
+  function clipsBusy() {
+    if (clipMsg) {
+      onStatusBanner?.({ type: 'error', text: 'Klip Flow sedang dijana. Tekan Berhenti dan tunggu klip semasa siap dahulu.' });
+    }
+    return Boolean(clipMsg);
+  }
+
+  function runFlowClipExtension(payload) {
+    return new Promise((resolve, reject) => {
+      const requestId = `vid_clip_${Date.now()}`;
+      const onMsg = (ev) => {
+        if (ev.source !== window || ev.data?.requestId !== requestId) return;
+        if (ev.data.type === 'BAH_FLOW_CLIP_PROGRESS') {
+          setClipMsg(`Babak #${payload.shotId}: ${ev.data.message}`);
+        } else if (ev.data.type === 'BAH_FLOW_CLIP_RESULT') {
+          window.removeEventListener('message', onMsg);
+          if (ev.data.ok) resolve(ev.data);
+          else reject(new Error(ev.data.error || 'Google Flow gagal menjana klip.'));
+        }
+      };
+      window.addEventListener('message', onMsg);
+      window.postMessage({ type: 'BAH_FLOW_CLIP_START', requestId, payload }, '*');
+    });
+  }
+
+  // Only touches the clip, so prompt edits typed while clips are being made survive
+  async function saveClip(projectId, shotId, blob) {
+    const opts = { method: 'DELETE' };
+    if (blob) {
+      opts.method = 'POST';
+      opts.body = new FormData();
+      opts.body.append('file', blob, 'klip.mp4');
+    }
+    const res = await apiFetch(`/api/video/projects/${projectId}/shots/${shotId}/video`, opts);
+    if (openProjectId.current !== projectId) return;
+    const { video_rel, hasVideo } = res.project.shots.find((s) => s.id === shotId);
+    setProject(res.project);
+    setShots((prev) => prev.map((s) => (s.id === shotId ? { ...s, video_rel, hasVideo } : s)));
+  }
+
+  async function handleClipChange(shotId, blob) {
+    try {
+      // Unsaved deletes renumber the shots, so the server must have the same numbering first
+      if (dirty && !(await handleSaveProject(true))) return;
+      await saveClip(project.id, shotId, blob);
+    } catch (err) {
+      onApiError?.(err);
+    }
+  }
+
+  async function handleGenerateClips() {
+    const targets = shots.filter((s) => clipTargets.includes(s.id));
+    const projectId = project.id;
+    setClipTargets(null);
+    if (dirty && !(await handleSaveProject(true))) return;
+
+    stopClipsRef.current = false;
+    setClipMsg('Menyediakan klip pertama...');
+    let done = 0;
+    try {
+      for (const s of targets) {
+        if (stopClipsRef.current) break;
+        const img = await fetch(mediaUrl(projectId, `film2/public/${s.image_rel}`));
+        if (!img.ok) throw new Error(`Gambar Babak #${s.id} tidak dapat dibaca.`);
+        const imgBlob = await img.blob();
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(imgBlob);
+        });
+        const out = await runFlowClipExtension({
+          shotId: s.id,
+          projectUrl: flowProjectUrls.current[projectId] || '',
+          dataUrl,
+          name: `babak-${s.id}-${Date.now()}.png`,
+          prompt: `${s.video_prompt} ${CLIP_RULES}`,
+          isLast: s === targets[targets.length - 1],
+        });
+        flowProjectUrls.current[projectId] = out.projectUrl;
+        await saveClip(projectId, s.id, await (await fetch(out.dataUrl)).blob());
+        done++;
+      }
+      onStatusBanner?.({
+        type: 'success',
+        text: `${done}/${targets.length} klip Google Flow disimpan. Tonton setiap satu sebelum render.`,
+      });
+    } catch (err) {
+      // Stop at the first failure: carrying on could burn credits on the same fault
+      onApiError?.(new Error(`Klip dihentikan selepas ${done}/${targets.length} siap. ${err.message}`));
+    } finally {
+      setClipMsg('');
+    }
+  }
+
   async function handleManualShotUpload(shotId, file) {
+    if (clipsBusy()) return;
     if (!project?.id || !file) return;
     const fd = new FormData();
     fd.append('file', file);
@@ -676,6 +789,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   }
 
   function removeShot(idx) {
+    if (clipsBusy()) return;
     setShots((prev) =>
       prev.filter((_, i) => i !== idx).map((s, i) => ({ ...s, id: i + 1 }))
     );
@@ -702,6 +816,8 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
     hasFinalVideo: false,
   };
   const job = project?.job;
+  const clipShots = shots.filter((s) => !s.keep_still);
+  const missingClips = clipShots.filter((s) => s.hasImage && !s.hasVideo);
   const isUniqueComplete =
     stats.totalShots > 0 &&
     stats.imagesReady === stats.totalShots &&
@@ -1492,6 +1608,17 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
                     )}
                     Jana Semua Visual Belum Siap (Gemini Web)
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setClipTargets(missingClips.map((s) => s.id))}
+                    disabled={!extHasFlow || genImgBusy || Boolean(clipMsg) || missingClips.length === 0}
+                    title={extHasFlow ? '' : 'Reload extension BuatApaHarini (v1.3.0) di chrome://extensions, kemudian refresh halaman ini.'}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[#1E1D1B] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-black disabled:opacity-50"
+                  >
+                    <Film className="h-3.5 w-3.5 text-[#F58C56]" />
+                    Jana Klip (Flow) · {clipShots.filter((s) => s.hasVideo).length}/{clipShots.length}
+                  </button>
                 </div>
               </div>
 
@@ -1502,8 +1629,25 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
                 </div>
               )}
 
+              {clipMsg && (
+                <div className="flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-bold text-amber-900">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#F58C56]" />
+                  <span className="flex-1">{clipMsg} Biarkan tab Flow terbuka di depan.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopClipsRef.current = true;
+                      setClipMsg('Berhenti selepas klip ini siap.');
+                    }}
+                    className="rounded-full bg-white px-3 py-1 text-[11px] font-bold text-rose-700"
+                  >
+                    Berhenti
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-                {shots.map((s) => {
+                {shots.map((s, idx) => {
                   const thumb = s.hasImage
                     ? mediaUrl(project.id, `film2/public/${s.image_rel}`, false, imgBust)
                     : '';
@@ -1513,7 +1657,17 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
                       className="flex flex-col overflow-hidden rounded-2xl border border-[#ECE5DC] bg-[#FAF7F2]"
                     >
                       <div className="relative aspect-[9/16] w-full bg-[#241A13]">
-                        {thumb ? (
+                        {s.hasVideo && !s.keep_still ? (
+                          <video
+                            controls
+                            muted
+                            preload="none"
+                            poster={thumb}
+                            aria-label={`Klip babak ${s.id}`}
+                            src={mediaUrl(project.id, `film2/public/${s.video_rel}`)}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : thumb ? (
                           <button
                             type="button"
                             onClick={() => setLightboxUrl(thumb)}
@@ -1564,6 +1718,63 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
                             />
                           </label>
                         </div>
+
+                        <label className="mt-2 flex items-center gap-1.5 text-[11px] font-bold text-[#6E655D]">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(s.keep_still)}
+                            disabled={Boolean(clipMsg)}
+                            onChange={(e) => updateShot(idx, { keep_still: e.target.checked })}
+                          />
+                          Kekal gambar (tiada klip)
+                        </label>
+                        {!s.keep_still && (
+                          <>
+                            <textarea
+                              rows={3}
+                              value={s.video_prompt || ''}
+                              disabled={Boolean(clipMsg)}
+                              onChange={(e) => updateShot(idx, { video_prompt: e.target.value })}
+                              aria-label={`Prompt gerakan babak ${s.id}`}
+                              className="mt-1.5 w-full rounded-xl border border-[#ECE5DC] bg-white p-2 text-[11px] text-[#1D1C1A]"
+                            />
+                            <div className="mt-1.5 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setClipTargets([s.id])}
+                                disabled={!extHasFlow || !s.hasImage || genImgBusy || Boolean(clipMsg)}
+                                className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl bg-white py-1.5 text-[11px] font-bold text-[#1D1C1A] shadow-sm hover:bg-[#F2ECE3] disabled:opacity-50"
+                              >
+                                <Film className="h-3 w-3 text-[#F58C56]" />
+                                {s.hasVideo ? 'Klip Semula' : 'Jana Klip'}
+                              </button>
+                              <label
+                                className="inline-flex cursor-pointer items-center justify-center rounded-xl bg-white p-1.5 text-[#6E655D] shadow-sm hover:bg-[#F2ECE3]"
+                                title="Muat naik klip MP4 (contoh: yang dimuat turun sendiri dari Flow)"
+                              >
+                                <Upload className="h-3.5 w-3.5" />
+                                <input
+                                  type="file"
+                                  accept="video/mp4"
+                                  className="hidden"
+                                  disabled={Boolean(clipMsg)}
+                                  onChange={(e) => e.target.files?.[0] && handleClipChange(s.id, e.target.files[0])}
+                                />
+                              </label>
+                              {s.hasVideo && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleClipChange(s.id, null)}
+                                  disabled={Boolean(clipMsg)}
+                                  aria-label={`Buang klip babak ${s.id}`}
+                                  className="rounded-xl bg-white p-1.5 text-rose-600 shadow-sm hover:bg-rose-50 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
                   );
@@ -1832,6 +2043,19 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
         </div>
       )}
 
+      <ConfirmDialog
+        open={Boolean(clipTargets)}
+        title="Jana klip di Google Flow?"
+        description="Satu klip 8 saat dibuat pada satu masa dan setiap satu guna kredit akaun Google kau. Pastikan gambar dan prompt gerakan dah disemak. Ralat pertama akan hentikan semuanya."
+        confirmLabel="Ya, Jana Klip"
+        cancelLabel="Batal"
+        details={[
+          { label: 'Jumlah klip', value: String(clipTargets?.length || 0) },
+          { label: 'Anggaran kredit', value: `${(clipTargets?.length || 0) * CREDITS_PER_CLIP} kredit Flow` },
+        ]}
+        onConfirm={handleGenerateClips}
+        onCancel={() => setClipTargets(null)}
+      />
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title="Padam Projek Video?"

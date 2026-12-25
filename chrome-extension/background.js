@@ -10,6 +10,16 @@ function sendProgress(adminTabId, requestId, stage, message, eventType = 'BAH_GE
   }).catch(() => {});
 }
 
+async function blobToBase64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 async function fetchUrlAsDataUrl(url) {
   if (!url) return null;
   if (url.startsWith('data:image/')) return url;
@@ -18,14 +28,7 @@ async function fetchUrlAsDataUrl(url) {
     if (!res.ok) return null;
     const blob = await res.blob();
     if (!blob || blob.size < 1500) return null;
-    const buf = await blob.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    const b64 = btoa(bin);
+    const b64 = await blobToBase64(blob);
     const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/png';
     return `data:${mime};base64,${b64}`;
   } catch {
@@ -223,6 +226,77 @@ async function runGeminiImagesBatch({ adminTabId, requestId, payload }) {
         : undefined,
   };
 }
+
+const FLOW_CLIP_TIMEOUT_MS = 6 * 60 * 1000;
+
+async function flowStep(tabId, step, arg = null) {
+  await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['flow_runner.js'] });
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    func: (s, a) => window.__bahFlow(s, a),
+    args: [step, arg],
+  });
+  if (!res?.result?.ok) throw new Error(res?.result?.error || 'Google Flow tidak memberi respons.');
+  return res.result.value;
+}
+
+// One clip per request: the admin page saves each clip before it asks for (and pays for) the next.
+async function runFlowClip({ adminTabId, requestId, payload }) {
+  const { projectUrl, dataUrl, name, prompt } = payload;
+  const progress = (message) =>
+    sendProgress(adminTabId, requestId, 'flow_clip', message, 'BAH_FLOW_CLIP_PROGRESS');
+
+  progress('Membuka Google Flow...');
+  let [tab] = projectUrl ? await chrome.tabs.query({ url: `${projectUrl}*` }) : [];
+  // Flow does not draw results in a hidden tab
+  if (tab) await chrome.tabs.update(tab.id, { active: true });
+  else tab = await chrome.tabs.create({ url: projectUrl || 'https://flow.google.com/', active: true });
+  await waitForTabComplete(tab.id, 30000);
+  if (!projectUrl) await flowStep(tab.id, 'newProject');
+  const flowUrl = (await chrome.tabs.get(tab.id)).url.split(/[?#]/)[0];
+
+  progress('Memasukkan gambar, prompt dan tetapan 10 kredit...');
+  const before = await flowStep(tab.id, 'prepare', { dataUrl, name, prompt });
+  await flowStep(tab.id, 'generate');
+
+  const spent = 'Kredit mungkin dah dipakai: semak projek dalam Flow dan muat naik klip itu secara manual kalau dah siap.';
+  const start = Date.now();
+  let nudged = false;
+  while (Date.now() - start < FLOW_CLIP_TIMEOUT_MS) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const state = await flowStep(tab.id, 'poll', before);
+    if (state.failed) throw new Error(state.failed);
+    if (state.url) {
+      progress('Memuat turun klip...');
+      const res = await fetch(state.url, { credentials: 'include' });
+      const blob = await res.blob();
+      if (!res.ok || blob.type !== 'video/mp4') throw new Error(`Klip siap tetapi gagal dimuat turun (${res.status}). ${spent}`);
+      return { ok: true, projectUrl: flowUrl, dataUrl: `data:video/mp4;base64,${await blobToBase64(blob)}` };
+    }
+    progress(`Google Flow sedang menjana klip... ${state.pct}`);
+    if (!nudged && Date.now() - start > FLOW_CLIP_TIMEOUT_MS / 2) {
+      nudged = true;
+      await chrome.tabs.update(tab.id, { active: true });
+    }
+  }
+  throw new Error(`Google Flow mengambil masa terlalu lama. ${spent}`);
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type !== 'BAH_FLOW_CLIP_START') return false;
+  const adminTabId = sender.tab.id;
+  const { requestId, payload } = msg;
+  sendResponse({ accepted: true, requestId });
+  runFlowClip({ adminTabId, requestId, payload })
+    .catch((err) => ({ ok: false, error: err.message }))
+    .then(async (result) => {
+      if (payload.isLast || !result.ok) await chrome.tabs.update(adminTabId, { active: true });
+      await chrome.tabs.sendMessage(adminTabId, { type: 'BAH_FLOW_CLIP_RESULT', requestId, ...result });
+    })
+    .catch(() => {});
+  return false;
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || (msg.type !== 'BAH_GEMINI_STORY_START' && msg.type !== 'BAH_GEMINI_IMAGES_START')) {

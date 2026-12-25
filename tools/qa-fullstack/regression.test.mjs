@@ -379,6 +379,42 @@ test('changed script text sets aside the old narration block', async () => {
   assert.deepEqual(fs.readdirSync(blocks).sort(), ['b01.wav.bak', 'b02.wav', 'b03.wav']);
 });
 
+test('Flow clips: Prophet scenes stay stills, replaced clips are removed, paths are jailed', async () => {
+  const { parseVideoStoryboardOutput } = await import('../../server/ai/videoStoryboard.js');
+  const parsed = parseVideoStoryboardOutput(
+    JSON.stringify({
+      shots: [
+        { raw_text: 'Baginda s.a.w. tersenyum.', keep_still: false },
+        { raw_text: 'Kafilah berjalan.', keep_still: false },
+        { raw_text: 'Rumah itu sunyi.', keep_still: true },
+      ],
+    })
+  );
+  assert.deepEqual(parsed.shots.map((s) => s.keep_still), [true, false, true]);
+
+  const { project } = (await api('POST', '/api/video/projects', { title: 'Klip', shots: parsed.shots })).json;
+  const url = `/api/video/projects/${project.id}`;
+  const pub = path.join(CERITA_ROOT, project.slug, 'film2', 'public');
+  const upload = async (bytes) => {
+    const body = new FormData();
+    body.append('file', new Blob([bytes]), 'k.mp4');
+    const res = await realFetch(`${BASE}${url}/shots/2/video`, { method: 'POST', headers, body });
+    return { status: res.status, json: await res.json() };
+  };
+  assert.equal((await upload('not a video at all')).status, 400);
+  const first = (await upload('\0\0\0\x18ftypmp42')).json.project.shots[1];
+  assert.ok(first.hasVideo);
+  const second = (await upload('\0\0\0\x18ftypmp42')).json.project.shots[1];
+  assert.ok(!fs.existsSync(path.join(pub, first.video_rel)), 'replaced clip left on disk');
+  assert.ok(fs.existsSync(path.join(pub, second.video_rel)));
+
+  // A user can open a still scene, and that choice survives a save
+  const opened = parsed.shots.map((s) => ({ ...s, keep_still: false, video_rel: '../../../secret.mp4' }));
+  const saved = (await api('PUT', url, { shots: opened })).json.project.shots;
+  assert.deepEqual(saved.map((s) => s.keep_still), [false, false, false]);
+  assert.deepEqual(saved.map((s) => s.video_rel), ['', '', '']);
+});
+
 test('bad input and aborted downloads do not crash the server', async () => {
   const bad = await api('POST', '/api/threads/publish', { topic: 'x', posts: '{bad' }).catch(() => null);
   assert.ok(await alive(), 'server died on malformed posts JSON');

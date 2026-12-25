@@ -1654,6 +1654,7 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
           initialDraft={selectedSahabahDraft}
           onClearInitialDraft={() => setSelectedSahabahDraft(null)}
           onDraftsChanged={loadDrafts}
+          onVideoProjectCreated={() => setTab('video')}
           onStatusBanner={onStatusBanner}
           onApiError={onApiError}
         />

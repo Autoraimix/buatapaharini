@@ -14,6 +14,21 @@ export const VIDEO_EFFECT_OPTIONS = [
 export const PAPER_CRAFT_STYLE_ANCHOR =
   'Generate a vertical 9:16 portrait image matching the exact handcrafted paper-craft diorama style, layered torn kraft paper and corrugated cardboard edges with visible paper fibres, miniature stop-motion set, warm sepia and golden desert lighting, soft volumetric dust haze, and shallow depth of field. Strictly faceless: every human figure must be seen ONLY from behind, in silhouette, or with pure pitch-black void shadow inside a deep hood — NEVER show any human face or facial profile. Never depict Rasulullah s.a.w., any prophet, or the Prophet\'s family in any human form (use warm golden light through a humble mud-brick doorway only). Zero text, zero letters, zero writing, zero logos.';
 
+// Scenes narrating Rasulullah s.a.w. stay a still of light: an AI video model could put a figure in it.
+export function mentionsProphet(shot) {
+  return /rasul|baginda|s\.a\.w|\bnabi\b/i.test(`${shot?.raw_text || ''} ${shot?.tts_text || ''}`);
+}
+
+export function withClipDefaults(shot) {
+  return {
+    ...shot,
+    keep_still: typeof shot.keep_still === 'boolean' ? shot.keep_still : mentionsProphet(shot),
+    video_prompt:
+      String(shot.video_prompt || '').trim() ||
+      'Paper cloth sways lightly in the breeze, faint dust drifts through the light, the figures make small, gentle movements. Slow, smooth camera push-in.',
+  };
+}
+
 export function slugifyProject(input) {
   const base = String(input || '')
     .toLowerCase()
@@ -71,6 +86,11 @@ PERATURAN VISUAL 1 BABAK = 1 GAMBAR UNIK (WAJIB):
 - Setiap "image_prompt" WAJIB bermula dengan: "Generate a vertical 9:16 portrait image matching the exact handcrafted paper-craft diorama style..." dan menegaskan: strictly faceless (back view, silhouette, or pitch-black void inside deep hoods), zero text/letters/logos.
 - LARANGAN KERAS AGAMA: JANGAN sekali-kali gambarkan Rasulullah s.a.w., mana-mana Nabi, atau isteri/keluarga Baginda dalam bentuk manusia/siluet/tangan. Untuk babak melibatkan Baginda, gambarkan hanya cahaya keemasan lembut yang keluar dari pintu rumah bata lumpur yang sederhana ("warm golden light glowing softly from a humble mud-brick doorway, empty courtyard, zero human figures").
 
+PERATURAN GERAKAN KLIP VIDEO (WAJIB):
+- Setiap babak mesti ada "video_prompt" Bahasa Inggeris (1-3 ayat) yang menghidupkan gambar babak ITU selama 8 saat mengikut ceritanya: siapa/apa bergerak, bagaimana, dan SATU gerakan kamera perlahan. Contoh: "The camel caravan walks slowly forward, ropes and cloth sway, faint dust drifts. Slow push-in."
+- Gerakan kecil dan realistik sahaja. Jangan minta watak berpaling ke kamera, watak baharu masuk, teks, atau pertukaran adegan.
+- "keep_still": true untuk SEMUA babak yang gambarnya melibatkan Rasulullah s.a.w., mana-mana Nabi, atau keluarga Baginda (babak cahaya). Selain itu false.
+
 PULANGKAN JSON SAH SAHAJA (dalam satu blok \`\`\`json ... \`\`\`, tanpa teks luar):
 \`\`\`json
 {
@@ -97,7 +117,9 @@ PULANGKAN JSON SAH SAHAJA (dalam satu blok \`\`\`json ... \`\`\`, tanpa teks lua
       "placeLabel": null,
       "arabicQuote": null,
       "sfxFile": "",
-      "image_prompt": "Generate a vertical 9:16 portrait image matching the exact handcrafted paper-craft diorama style, torn kraft paper and corrugated cardboard edges, warm sepia lighting... Scene: ... Strictly faceless, zero text, zero logos."
+      "image_prompt": "Generate a vertical 9:16 portrait image matching the exact handcrafted paper-craft diorama style, torn kraft paper and corrugated cardboard edges, warm sepia lighting... Scene: ... Strictly faceless, zero text, zero logos.",
+      "video_prompt": "What moves in this exact scene, then one slow camera move.",
+      "keep_still": false
     }
   ]
 }
@@ -215,7 +237,7 @@ export function normalizeShotList(rawShots = []) {
           }
         : null;
 
-    return {
+    return withClipDefaults({
       id,
       arc: String(s?.arc || (id <= 2 ? 'Cold Open Hook' : 'Story')).trim(),
       raw_text: rawText,
@@ -223,6 +245,10 @@ export function normalizeShotList(rawShots = []) {
       voice_mode: voiceMode,
       image_prompt: imagePrompt,
       image_rel: String(s?.image_rel || s?.image || '').trim(),
+      video_prompt: s?.video_prompt,
+      // This path gets deleted when a clip is replaced, so accept only names the server made
+      video_rel: /^scenes\/clip-[\d-]+\.mp4$/.test(s?.video_rel) ? s.video_rel : '',
+      keep_still: s?.keep_still,
       camera: cam,
       scaleFrom,
       scaleTo,
@@ -238,7 +264,7 @@ export function normalizeShotList(rawShots = []) {
       audio_duration: Number.isFinite(Number(s?.audio_duration)) ? Number(s.audio_duration) : null,
       spectral_hz: Number.isFinite(Number(s?.spectral_hz)) ? Number(s.spectral_hz) : null,
       audio_status: String(s?.audio_status || '').trim(),
-    };
+    });
   });
 }
 
@@ -249,7 +275,10 @@ export function parseVideoStoryboardOutput(rawOutput, fallbackMeta = {}) {
       'Gagal mengurai JSON storyboard daripada jawapan AI. Pastikan jawapan mengandungi array "shots".'
     );
   }
-  const shots = normalizeShotList(parsed.shots);
+  // The AI may only add stills; a false from it must not override the narration check.
+  const shots = normalizeShotList(
+    parsed.shots.map((s) => ({ ...s, keep_still: s?.keep_still === true ? true : undefined }))
+  );
   const references = Array.isArray(parsed.references)
     ? parsed.references.map((r) => String(r || '').trim()).filter(Boolean).slice(0, 6)
     : [];

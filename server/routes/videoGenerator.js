@@ -13,6 +13,7 @@ import {
   normalizeShotList,
   parseVideoStoryboardOutput,
   slugifyProject,
+  withClipDefaults,
 } from '../ai/videoStoryboard.js';
 
 const USER_HOME = os.homedir();
@@ -81,6 +82,8 @@ const BGM_PRESETS = {
   },
 };
 
+const CLIP_SECONDS = 8; // length the extension asks Google Flow for
+
 const SHARED_SFX_FILES = [
   path.join(CERITA_ROOT, 'abu-lubabah', 'film2', 'public', 'audio', 'sfx-desert-wind.mp3'),
   path.join(CERITA_ROOT, 'abu-lubabah', 'film2', 'public', 'audio', 'sfx-whoosh.mp3'),
@@ -125,6 +128,14 @@ function parseJsonSafe(raw, fallback) {
   }
 }
 
+function hasClip(projectDir, shot) {
+  return Boolean(shot.video_rel && fs.existsSync(path.join(projectDir, 'film2', 'public', shot.video_rel)));
+}
+
+function removeClip(projectDir, shot) {
+  if (shot.video_rel) fs.rmSync(path.join(projectDir, 'film2', 'public', shot.video_rel), { force: true });
+}
+
 function serializeProject(row) {
   if (!row) return null;
   const shots = parseJsonSafe(row.shots_json, []);
@@ -136,6 +147,7 @@ function serializeProject(row) {
   // Compute unique image stats & audio completion live
   const imageCounts = new Map();
   let imagesReady = 0;
+  let clipsReady = 0;
   let audioReady = 0;
   let audioOutliers = 0;
 
@@ -154,9 +166,13 @@ function serializeProject(row) {
     if (hasAudio) audioReady++;
     if (s.audio_status && s.audio_status !== 'ok') audioOutliers++;
 
+    const hasVideo = hasClip(projectDir, s);
+    if (hasVideo) clipsReady++;
+
     return {
-      ...s,
+      ...withClipDefaults(s),
       hasImage,
+      hasVideo,
       hasAudio,
       audio_rel: hasAudio ? audRel : s.audio_rel || '',
     };
@@ -215,6 +231,7 @@ function serializeProject(row) {
       imagesReady,
       uniqueImages: imageCounts.size,
       duplicateImages,
+      clipsReady,
       audioReady,
       audioOutliers,
       hasPreviewAudio,
@@ -502,7 +519,33 @@ export const RemotionRoot: React.FC = () => {
       .map((r) => `  ${JSON.stringify(String(r))},`)
       .join('\n')}\n];`;
     sv = sv.replace(/const REFERENCES_LIST\s*=\s*\[[\s\S]*?\];/, refsLiteral);
+    // Episodes keep their own copy of the template, so add clip support to whichever copy is there.
+    if (!sv.includes('OffthreadVideo')) {
+      sv = sv.replace(/\bImg,/, 'Img,\n  OffthreadVideo,').replace(
+        /<Img\s+src=\{staticFile\(shot\.image\)\}[\s\S]*?\/>/,
+        (img) => `{shot.video ? (
+          <OffthreadVideo
+            muted
+            src={staticFile(shot.video)}
+            playbackRate={Math.min(1, (${CLIP_SECONDS} * fps) / durationInFrames)}
+            style={{ width: "100%", height: "100%", objectFit: "cover", filter: shot.colorFilter }}
+          />
+        ) : (
+          ${img}
+        )}`
+      );
+    }
+    if (!sv.includes('staticFile(shot.video)') && shots.some((s) => !s.keep_still && hasClip(projectDir, s))) {
+      throw new Error('ShotView.tsx episod ini tidak dikenali, jadi klip Flow tidak dapat dimasukkan.');
+    }
     fs.writeFileSync(shotViewPath, sv, 'utf8');
+  }
+  const typesPath = path.join(filmDir, 'src', 'types.ts');
+  if (fs.existsSync(typesPath)) {
+    const types = fs.readFileSync(typesPath, 'utf8');
+    if (!/^\s*video\?:/m.test(types)) {
+      fs.writeFileSync(typesPath, types.replace(/^(\s*)image: string;.*$/m, '$&\n$1video?: string;'), 'utf8');
+    }
   }
 
   return { projectDir, filmDir, compId, bgmPublicRel };
@@ -522,6 +565,10 @@ function writeSceneConfigAndQuotes(projectDir, shots) {
       effects: Array.isArray(s.effects) && s.effects.length > 0 ? s.effects : ['dust'],
       puppetMotion: s.puppetMotion || 'none',
     };
+    if (!withClipDefaults(s).keep_still && hasClip(projectDir, s)) {
+      // The clip has its own camera move
+      Object.assign(entry, { video: s.video_rel, camera: 'push-in', scaleFrom: 1, scaleTo: 1 });
+    }
     if (s.colorFilter) entry.colorFilter = s.colorFilter;
     if (s.sfxFile) {
       entry.sfxFile = s.sfxFile;
@@ -700,6 +747,7 @@ function importDiskEpisodeToDb(slug) {
       voice_mode: modeByShot.get(id) || 'warm',
       image_prompt: promptByShot.get(id) || '',
       image_rel: cfg.image || '',
+      video_rel: cfg.video || '',
       camera: cfg.camera || 'push-in',
       scaleFrom: Number(cfg.scaleFrom ?? 1.0),
       scaleTo: Number(cfg.scaleTo ?? 1.12),
@@ -1391,7 +1439,9 @@ im.save(sys.argv[2], "JPEG", quality=88)
         const outPng = path.join(CERITA_ROOT, row.slug, 'film2', 'public', rel);
         saveProcessedImageViaPillow(tmpRaw, outPng, req.file ? 0.0 : trimPct);
 
-        shots[idx] = { ...shots[idx], image_rel: rel };
+        // The old clip animates the old picture
+        removeClip(path.join(CERITA_ROOT, row.slug), shots[idx]);
+        shots[idx] = { ...shots[idx], image_rel: rel, video_rel: '' };
         db.prepare('UPDATE video_projects SET shots_json = ?, updated_at = ? WHERE id = ?').run(
           JSON.stringify(shots),
           new Date().toISOString(),
@@ -1413,6 +1463,51 @@ im.save(sys.argv[2], "JPEG", quality=88)
       }
     }
   );
+
+  function updateClip(req, res, clipPath) {
+    const id = Number(req.params.id);
+    const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(id);
+    const shots = parseJsonSafe(row?.shots_json, []);
+    const shot = shots.find((s) => Number(s.id) === Number(req.params.shotId));
+    if (!shot) return res.status(404).json({ error: 'Projek atau babak tidak ditemui.' });
+
+    const projectDir = path.join(CERITA_ROOT, row.slug);
+    let rel = '';
+    if (clipPath) {
+      // Unique name: deleting a shot renumbers the rest, so shot-NN.mp4 could overwrite a neighbour's clip
+      rel = `scenes/clip-${shot.id}-${Date.now()}.mp4`;
+      const dst = path.join(projectDir, 'film2', 'public', rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(clipPath, dst);
+    }
+    removeClip(projectDir, shot);
+    shot.video_rel = rel;
+    db.prepare('UPDATE video_projects SET shots_json = ?, updated_at = ? WHERE id = ?').run(
+      JSON.stringify(shots),
+      new Date().toISOString(),
+      id
+    );
+    res.json({
+      ok: true,
+      project: serializeProject(db.prepare('SELECT * FROM video_projects WHERE id = ?').get(id)),
+    });
+  }
+
+  router.post('/projects/:id/shots/:shotId/video', requireAdmin, tempUpload.single('file'), (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'Fail klip MP4 diperlukan.' });
+    try {
+      if (fs.readFileSync(req.file.path).toString('latin1', 4, 8) !== 'ftyp') {
+        return res.status(400).json({ error: 'Fail itu bukan MP4 yang sah.' });
+      }
+      updateClip(req, res, req.file.path);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    } finally {
+      fs.rmSync(req.file.path, { force: true });
+    }
+  });
+
+  router.delete('/projects/:id/shots/:shotId/video', requireAdmin, (req, res) => updateClip(req, res, ''));
 
   router.post(
     '/projects/:id/bgm-upload',
@@ -1516,7 +1611,13 @@ im.save(sys.argv[2], "JPEG", quality=88)
 
     const shots = parseJsonSafe(row.shots_json, []);
     const references = parseJsonSafe(row.references_json, []);
-    const { projectDir, filmDir, compId } = ensureRemotionScaffold(row, shots, references);
+    let scaffold;
+    try {
+      scaffold = ensureRemotionScaffold(row, shots, references);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+    const { projectDir, filmDir, compId } = scaffold;
     const { sceneCfgPath, quotesPath } = writeSceneConfigAndQuotes(projectDir, shots);
     const normDir = path.join(projectDir, 'narasi', 'norm');
     const dursPath = path.join(projectDir, 'narasi', 'durations.json');

@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   Clock,
+  Film,
   Globe,
   Image as ImageIcon,
   Loader2,
@@ -57,6 +58,7 @@ export function AdminSahabahStory({
   initialDraft = null,
   onClearInitialDraft,
   onDraftsChanged,
+  onVideoProjectCreated,
   onStatusBanner,
   onApiError,
 }) {
@@ -79,6 +81,7 @@ export function AdminSahabahStory({
   const [activeDraft, setActiveDraft] = useState(initialDraft);
   const [storyMeta, setStoryMeta] = useState(null);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [creatingVideo, setCreatingVideo] = useState(false);
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
 
   const [generatingImages, setGeneratingImages] = useState(false);
@@ -862,6 +865,27 @@ export function AdminSahabahStory({
     }
   }
 
+  async function handleMakeVideo() {
+    const story = (activeDraft.posts || [])
+      .filter((p) => !isPromoSellingPost(p))
+      .map((p) => (typeof p === 'string' ? p : String(p?.content || '')).trim())
+      .filter(Boolean)
+      .join('\n\n');
+    setCreatingVideo(true);
+    try {
+      const res = await apiFetch('/api/video/projects', {
+        method: 'POST',
+        body: JSON.stringify({ title: activeDraft.topic || 'Kisah Sahabah', raw_story: story }),
+      });
+      onStatusBanner?.({ type: 'success', text: `Projek video "${res.project.title}" dicipta daripada cerita ini.` });
+      onVideoProjectCreated?.();
+    } catch (err) {
+      onApiError?.(err);
+    } finally {
+      setCreatingVideo(false);
+    }
+  }
+
   async function handleDismissDripStatus() {
     try {
       const res = await apiFetch('/api/threads/sahabah/dismiss-drip', { method: 'POST' });
@@ -1391,6 +1415,15 @@ export function AdminSahabahStory({
                 placeholder="Story Title"
               />
             </div>
+            <button
+              type="button"
+              disabled={creatingVideo || generating}
+              onClick={handleMakeVideo}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#F58C56] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#e37942] disabled:opacity-60"
+            >
+              {creatingVideo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Film className="h-3.5 w-3.5" />}
+              Buat Video
+            </button>
           </div>
 
           {/* Gemini Web Visual Testing & Attachment Studio */}

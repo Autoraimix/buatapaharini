@@ -8,19 +8,16 @@
         {
           type: 'BAH_EXTENSION_PONG',
           requestId,
-          version: '1.2.3',
-          capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images'],
+          version: chrome.runtime.getManifest().version,
+          capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images', 'flow-video'],
         },
         '*'
       );
       return;
     }
 
-    if (type === 'BAH_GEMINI_STORY_START' || type === 'BAH_GEMINI_IMAGES_START') {
-      const resultType =
-        type === 'BAH_GEMINI_IMAGES_START'
-          ? 'BAH_GEMINI_IMAGES_RESULT'
-          : 'BAH_GEMINI_STORY_RESULT';
+    if (['BAH_GEMINI_STORY_START', 'BAH_GEMINI_IMAGES_START', 'BAH_FLOW_CLIP_START'].includes(type)) {
+      const resultType = type.replace(/START$/, 'RESULT');
       chrome.runtime.sendMessage(
         { type, requestId, payload },
         (response) => {
@@ -33,7 +30,7 @@
                 error:
                   chrome.runtime.lastError?.message ||
                   response?.error ||
-                  'Extension could not start Gemini Web automation.',
+                  'Extension could not start browser automation.',
               },
               '*'
             );
@@ -49,7 +46,9 @@
       (msg.type === 'BAH_GEMINI_STORY_PROGRESS' ||
         msg.type === 'BAH_GEMINI_STORY_RESULT' ||
         msg.type === 'BAH_GEMINI_IMAGES_PROGRESS' ||
-        msg.type === 'BAH_GEMINI_IMAGES_RESULT')
+        msg.type === 'BAH_GEMINI_IMAGES_RESULT' ||
+        msg.type === 'BAH_FLOW_CLIP_PROGRESS' ||
+        msg.type === 'BAH_FLOW_CLIP_RESULT')
     ) {
       window.postMessage(msg, '*');
     }
