@@ -2,6 +2,8 @@ import db from '../db.js';
 import { getThreadsToken, refreshThreadsToken, refreshUserToken } from './threadsToken.js';
 import { classifyError } from './errorClassifier.js';
 import { executeAiTask, safeParseJSON } from './openrouter.js';
+import { recordActivityLog } from '../activityLog.js';
+import { ensurePublicMediaUrl } from './mediaHosting.js';
 
 const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 30 * 60 * 1000;
@@ -12,9 +14,34 @@ async function humanDelay(extraMs = 0) {
   await new Promise((r) => setTimeout(r, base + extraMs));
 }
 
+async function waitForContainerReady(containerId, accessToken, maxChecks = 12) {
+  await new Promise((r) => setTimeout(r, 2000));
+  for (let i = 0; i < maxChecks; i++) {
+    try {
+      const res = await fetch(
+        `https://graph.threads.net/v1.0/${encodeURIComponent(containerId)}?fields=id,status,error_message&access_token=${encodeURIComponent(accessToken)}`
+      );
+      if (res.ok) {
+        const info = await res.json();
+        const st = String(info?.status || '').toUpperCase();
+        if (st === 'FINISHED' || st === 'PUBLISHED') return;
+        if (st === 'ERROR' || st === 'EXPIRED') {
+          throw new Error(
+            `Container ${containerId} failed (${st}): ${info?.error_message || 'Unknown container error'}`
+          );
+        }
+      }
+    } catch (err) {
+      if (/Container .* failed/i.test(err?.message || '')) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
 async function publishSingle(text, accessToken, imageUrl = null) {
-  const containerBody = imageUrl
-    ? { media_type: 'IMAGE', image_url: imageUrl, text, access_token: accessToken }
+  const publicImageUrl = imageUrl ? await ensurePublicMediaUrl(imageUrl) : null;
+  const containerBody = publicImageUrl
+    ? { media_type: 'IMAGE', image_url: publicImageUrl, text, access_token: accessToken }
     : { media_type: 'TEXT', text, access_token: accessToken };
 
   const createRes = await fetch('https://graph.threads.net/v1.0/me/threads', {
@@ -27,6 +54,10 @@ async function publishSingle(text, accessToken, imageUrl = null) {
     throw Object.assign(new Error(body), { rawBody: body });
   }
   const { id: containerId } = await createRes.json();
+
+  if (publicImageUrl) {
+    await waitForContainerReady(containerId, accessToken);
+  }
 
   const pubRes = await fetch('https://graph.threads.net/v1.0/me/threads_publish', {
     method: 'POST',
@@ -90,18 +121,13 @@ function runAiDiagnosisAsync(eventId, errorType, errorMessage, contextJson) {
   })();
 }
 
-export async function processThreadsQueue() {
-  const pauseConfig = db
-    .prepare("SELECT value FROM system_config WHERE key = 'automation_paused'")
-    .get();
-  if (pauseConfig?.value === 'true') {
-    return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'Automation paused' };
-  }
+export function isAutomationPaused() {
+  return (
+    db.prepare("SELECT value FROM system_config WHERE key = 'automation_paused'").get()?.value === 'true'
+  );
+}
 
-  const nowIso = new Date().toISOString();
-  const due = db
-    .prepare(
-      `SELECT
+const DUE_POSTS_SQL = `SELECT
          p.*,
          a.api_key AS account_api_key,
          a.username AS account_username,
@@ -113,9 +139,30 @@ export async function processThreadsQueue() {
        LEFT JOIN thread_accounts a ON p.account_id = a.id
        WHERE p.status = 'pending'
          AND p.scheduled_at <= ?
-         AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?)`
-    )
-    .all(nowIso, nowIso);
+         AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?)`;
+
+let queueRunning = false;
+
+// Cron and the "process now" button can overlap; a second run would publish the same rows again
+export async function processThreadsQueue() {
+  if (queueRunning) {
+    return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'Queue already running' };
+  }
+  queueRunning = true;
+  try {
+    return await runThreadsQueue();
+  } finally {
+    queueRunning = false;
+  }
+}
+
+async function runThreadsQueue() {
+  if (isAutomationPaused()) {
+    return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'Automation paused' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const due = db.prepare(DUE_POSTS_SQL).all(nowIso, nowIso);
 
   if (due.length === 0) {
     return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'No posts due' };
@@ -126,15 +173,21 @@ export async function processThreadsQueue() {
   let retried = 0;
   let skipped = 0;
 
-  for (const row of due) {
-    if (row.account_rate_limited_until && row.account_rate_limited_until > nowIso) {
+  for (const dueRow of due) {
+    if (dueRow.account_rate_limited_until && dueRow.account_rate_limited_until > nowIso) {
       skipped++;
       continue;
     }
 
+    await humanDelay((dueRow.account_strikes ?? 0) >= 5 ? 60_000 : 0);
+
+    // The post may have been edited, deleted, paused or rate-limited during the delay
+    const row = db.prepare(`${DUE_POSTS_SQL} AND p.id = ?`).get(nowIso, nowIso, dueRow.id);
+    if (!row || isAutomationPaused() || (row.account_rate_limited_until ?? '') > new Date().toISOString()) {
+      skipped++;
+      continue;
+    }
     const currentStrikes = row.account_strikes ?? 0;
-    const extraPenaltyMs = currentStrikes >= 5 ? 60_000 : 0;
-    await humanDelay(extraPenaltyMs);
 
     const token = row.account_api_key || getThreadsToken();
     if (!token) {
@@ -151,6 +204,14 @@ export async function processThreadsQueue() {
         `No API key for @${row.account_username}`,
         row.id
       );
+      recordActivityLog({
+        status: 'error',
+        category: 'threads',
+        actor: 'queue-worker',
+        action: `Scheduled Post Failed • @${row.account_username || 'unknown'}`,
+        message: `No API key configured for @${row.account_username || 'unknown'}`,
+        metadata: { postId: row.id, topic: row.topic },
+      });
       failed++;
       continue;
     }
@@ -183,6 +244,14 @@ export async function processThreadsQueue() {
         );
       }
 
+      recordActivityLog({
+        status: 'success',
+        category: 'threads',
+        actor: 'queue-worker',
+        action: `Scheduled Post Published • @${row.account_username || 'unknown'}`,
+        message: `${row.topic} (Threads ID: ${postId})`,
+        metadata: { postId: row.id, threadsPostId: postId, topic: row.topic },
+      });
       success++;
     } catch (err) {
       const rawBody = err?.rawBody ?? err?.message ?? '';
@@ -208,9 +277,11 @@ export async function processThreadsQueue() {
           let newToken;
           if (row.account_api_key) {
             newToken = await refreshUserToken(row.account_api_key);
-            db.prepare('UPDATE thread_accounts SET api_key = ?, updated_at = ? WHERE id = ?').run(
+            const refreshedAt = new Date().toISOString();
+            db.prepare('UPDATE thread_accounts SET api_key = ?, token_issued_at = ?, updated_at = ? WHERE id = ?').run(
               newToken,
-              new Date().toISOString(),
+              refreshedAt,
+              refreshedAt,
               row.account_id
             );
           } else {
@@ -238,6 +309,14 @@ export async function processThreadsQueue() {
             publishedAt,
             eventId
           );
+          recordActivityLog({
+            status: 'success',
+            category: 'threads',
+            actor: 'queue-worker',
+            action: `Scheduled Post Published (Token Refreshed) • @${row.account_username || 'unknown'}`,
+            message: `${row.topic} (Threads ID: ${postId})`,
+            metadata: { postId: row.id, threadsPostId: postId },
+          });
           success++;
         } catch (retryErr) {
           if (retryCount < MAX_RETRIES) {
@@ -258,6 +337,14 @@ export async function processThreadsQueue() {
               row.id
             );
             db.prepare("UPDATE automation_events SET fix_outcome = 'failed' WHERE id = ?").run(eventId);
+            recordActivityLog({
+              status: 'error',
+              category: 'threads',
+              actor: 'queue-worker',
+              action: `Scheduled Post Failed • @${row.account_username || 'unknown'}`,
+              message: `Token refresh failed after ${MAX_RETRIES} attempts: ${retryErr.message}`,
+              metadata: { postId: row.id, topic: row.topic },
+            });
             failed++;
           }
         }
@@ -288,6 +375,14 @@ export async function processThreadsQueue() {
           `Rate-limited — will retry after ${new Date(rateLimitedUntil).toLocaleTimeString()}`,
           row.id
         );
+        recordActivityLog({
+          status: 'error',
+          category: 'threads',
+          actor: 'queue-worker',
+          action: `Scheduled Post Rate-Limited • @${row.account_username || 'unknown'}`,
+          message: rawBody.slice(0, 300) || `Backed off until ${rateLimitedUntil}`,
+          metadata: { postId: row.id, rateLimitedUntil },
+        });
         skipped++;
       } else {
         if (row.account_id) {
@@ -354,6 +449,14 @@ export async function processThreadsQueue() {
           if (classified.type === 'unknown' || !classified.knownFix) {
             runAiDiagnosisAsync(eventId, classified.type, rawBody, JSON.stringify({ username: row.account_username, postId: row.id, topic: row.topic }));
           }
+          recordActivityLog({
+            status: 'error',
+            category: 'threads',
+            actor: 'queue-worker',
+            action: `Scheduled Post Failed • @${row.account_username || 'unknown'}`,
+            message: `Permanently failed after ${MAX_RETRIES} retries: ${rawBody.slice(0, 300)}`,
+            metadata: { postId: row.id, topic: row.topic, errorType: classified.type },
+          });
           failed++;
         }
       }

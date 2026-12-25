@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Bot,
   Lock,
@@ -56,6 +57,7 @@ import {
 } from '../api';
 import { AdminThreadsPosting } from './AdminThreadsPosting';
 import { AdminPersonas } from './AdminPersonas';
+import { AdminActivityLog } from './AdminActivityLog';
 import { AdminOverviewBento } from './AdminOverviewBento';
 import { ConfirmDialog, ResultDialog } from './ActionModals';
 import { CategoryDropdown } from './CategoryDropdown';
@@ -119,12 +121,12 @@ export function AdminDashboard({
   categories,
   products,
   onCatalogChanged,
-  storeName = 'BeliApaHarini',
+  storeName = 'BuatApaHarini',
   onNavigateStorefront,
 }) {
   const [authed, setAuthed] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [adminMenu, setAdminMenu] = useState('catalog'); // 'catalog' | 'posting' | 'personas' | 'password'
+  const [adminMenu, setAdminMenu] = useState('catalog'); // 'catalog' | 'posting' | 'personas' | 'logs' | 'password'
 
   // Login form
   const [username, setUsername] = useState('');
@@ -896,7 +898,7 @@ export function AdminDashboard({
       triggerDownload(
         JSON.stringify(data.products || [], null, 2),
         'application/json;charset=utf-8',
-        `beliapaharini-export-${new Date().toISOString().slice(0, 10)}.json`
+        `buatapaharini-export-${new Date().toISOString().slice(0, 10)}.json`
       );
       setStatusBanner({ type: 'success', text: `Exported ${count} products to JSON.` });
     } catch (err) {
@@ -911,7 +913,7 @@ export function AdminDashboard({
       triggerDownload(
         csvText,
         'text/csv;charset=utf-8',
-        `beliapaharini-export-${new Date().toISOString().slice(0, 10)}.csv`
+        `buatapaharini-export-${new Date().toISOString().slice(0, 10)}.csv`
       );
       setStatusBanner({ type: 'success', text: 'Exported catalog to CSV.' });
     } catch (err) {
@@ -1113,7 +1115,7 @@ export function AdminDashboard({
       'code,title,description,category_slug,tags,image_url,shopee_url,shopee_price,shopee_rating,tiktok_url,tiktok_price,tiktok_rating,lazada_url,lazada_price,lazada_rating,pinduoduo_url,pinduoduo_price,pinduoduo_rating,purchase_count',
       ',Sample Powerbank 10000mAh,Fast charging slim powerbank,tech,"powerbank,charger",/icons/icon-512.svg,https://shopee.com.my/sample,49.90,4.9,https://www.tiktok.com/sample,45.00,4.8,https://www.lazada.com.my/sample,47.50,4.8,,,350',
     ].join('\n');
-    triggerDownload(sample, 'text/csv;charset=utf-8', 'beliapaharini-sample-template.csv');
+    triggerDownload(sample, 'text/csv;charset=utf-8', 'buatapaharini-sample-template.csv');
     setStatusBanner({ type: 'success', text: 'Sample CSV template downloaded.' });
   }
 
@@ -1259,6 +1261,7 @@ export function AdminDashboard({
     { id: 'catalog', label: 'Catalog', icon: Package, badge: products.length },
     { id: 'posting', label: 'AI Posting', icon: Bot },
     { id: 'personas', label: 'Personas', icon: Users },
+    { id: 'logs', label: 'Activity Log', icon: Activity },
   ];
 
   const generalNavItems = [
@@ -1655,6 +1658,13 @@ export function AdminDashboard({
 
       {adminMenu === 'personas' && (
         <AdminPersonas
+          onStatusBanner={setStatusBanner}
+          onApiError={handleApiError}
+        />
+      )}
+
+      {adminMenu === 'logs' && (
+        <AdminActivityLog
           onStatusBanner={setStatusBanner}
           onApiError={handleApiError}
         />
@@ -2921,13 +2931,14 @@ export function AdminDashboard({
       {/* Mobile Admin Floating Bottom Dock (matches Storefront PWA dock) */}
       <nav
         aria-label="Admin mobile navigation"
-        className="fixed bottom-3 left-1/2 z-40 w-[calc(100%-20px)] max-w-md -translate-x-1/2 rounded-[26px] bg-[#1E1D1B] px-2.5 py-2 shadow-[0_14px_38px_rgba(18,16,14,0.32)] md:hidden"
+        className="fixed bottom-3 left-1/2 z-40 w-[calc(100%-20px)] max-w-md -translate-x-1/2 rounded-[26px] bg-[#1E1D1B] px-2 py-2 shadow-[0_14px_38px_rgba(18,16,14,0.32)] md:hidden"
       >
         <div className="flex items-center justify-between">
           {[...menuNavItems, ...generalNavItems].map((item) => {
             const Icon = item.icon;
             const isActive = adminMenu === item.id;
-            const shortLabel = item.id === 'password' ? 'Password' : item.label;
+            const shortLabel =
+              item.id === 'password' ? 'Password' : item.id === 'logs' ? 'Logs' : item.label;
             return (
               <button
                 key={item.id}
@@ -2938,7 +2949,7 @@ export function AdminDashboard({
                   setStatusBanner(null);
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                className={`relative flex flex-col items-center gap-0.5 rounded-2xl px-2.5 py-1 transition ${
+                className={`relative flex flex-col items-center gap-0.5 rounded-2xl px-1.5 py-1 transition ${
                   isActive
                     ? 'bg-[#F58C56]/15 text-[#F58C56]'
                     : 'text-[#A69F98] hover:text-white'
@@ -2954,7 +2965,7 @@ export function AdminDashboard({
               type="button"
               aria-label="View Storefront"
               onClick={onNavigateStorefront}
-              className="flex flex-col items-center gap-0.5 rounded-2xl px-2.5 py-1 text-[#A69F98] transition hover:text-white"
+              className="flex flex-col items-center gap-0.5 rounded-2xl px-1.5 py-1 text-[#A69F98] transition hover:text-white"
             >
               <Store className="h-4 w-4" />
               <span className="whitespace-nowrap text-[10px] font-bold">Store</span>
@@ -2969,7 +2980,7 @@ export function AdminDashboard({
         description={
           pendingSaveProduct?.isEdit
             ? `Are you sure you want to save these changes to ${pendingSaveProduct.productCode}?`
-            : 'Are you sure you want to publish this product to the BeliApaHarini catalog?'
+            : 'Are you sure you want to publish this product to the BuatApaHarini catalog?'
         }
         details={pendingSaveProduct?.details || []}
         confirmLabel={pendingSaveProduct?.isEdit ? 'Yes, Save Changes' : 'Yes, Add Product'}

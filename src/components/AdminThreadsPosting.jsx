@@ -50,6 +50,7 @@ import { BUILTIN_PERSONAS } from './AdminPersonas';
 import { PostNowPreviewPanel, DraftReviewPanel } from './AdminThreadsPreview';
 import { AdminThreadsEngage } from './AdminThreadsEngage';
 import { AdminSahabahStory } from './AdminSahabahStory';
+import { AdminVideoGenerator } from './AdminVideoGenerator';
 import { ConfirmDialog, ResultDialog } from './ActionModals';
 
 const MYT_TZ = 'Asia/Kuala_Lumpur';
@@ -1098,7 +1099,7 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
       .replace(/\s{2,}/g, ' ')
       .trim();
 
-  // Helper: fill topic from BeliApaHarini catalog product (clean item name + replace with all product store links)
+  // Helper: fill topic from BuatApaHarini catalog product (clean item name + replace with all product store links)
   const handlePickProductForTopic = (productId, targetMode) => {
     const p = products.find((item) => String(item.id) === String(productId));
     if (!p) return;
@@ -1621,6 +1622,7 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
             {[
               { id: 'compose', label: 'Compose', icon: Sparkles },
               { id: 'sahabah', label: 'Sahabah Stories', icon: BookOpen },
+              { id: 'video', label: 'Video Generator', icon: Film },
               { id: 'automate', label: 'Automate Post', icon: Bot },
               { id: 'engage', label: 'Engage', icon: MessageCircle },
               { id: 'drafts', label: 'Drafts', icon: Save },
@@ -1652,6 +1654,13 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
           initialDraft={selectedSahabahDraft}
           onClearInitialDraft={() => setSelectedSahabahDraft(null)}
           onDraftsChanged={loadDrafts}
+          onStatusBanner={onStatusBanner}
+          onApiError={onApiError}
+        />
+      )}
+
+      {tab === 'video' && (
+        <AdminVideoGenerator
           onStatusBanner={onStatusBanner}
           onApiError={onApiError}
         />
@@ -1942,14 +1951,14 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="file"
-                id="beliapaharini-threads-excel"
+                id="buatapaharini-threads-excel"
                 className="hidden"
                 accept=".xlsx,.xls,.csv"
                 onChange={handleExcelImport}
               />
               <button
                 type="button"
-                onClick={() => document.getElementById('beliapaharini-threads-excel')?.click()}
+                onClick={() => document.getElementById('buatapaharini-threads-excel')?.click()}
                 className="inline-flex items-center gap-1.5 rounded-2xl bg-white px-3.5 py-2 text-xs font-bold text-[#1D1C1A] shadow-sm"
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" /> Import Excel
@@ -2586,37 +2595,106 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
               No saved drafts.
             </div>
           ) : (
-            drafts.map((d) => (
-              <div
-                key={d.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[24px] bg-white p-4 shadow-sm"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-extrabold text-[#1D1C1A]">{d.topic}</div>
-                  <div className="text-xs text-[#8C837A]">
-                    {d.posts.length} post(s) · {d.postType}
-                    {d.personas.length ? ` · ${d.personas.slice(0, 2).join(', ')}` : ''}
+            drafts.map((d) => {
+              const attachedImgs = (Array.isArray(d.posts) ? d.posts : [])
+                .map((p) => (typeof p === 'object' ? p?.imageUrl : ''))
+                .filter(Boolean);
+              return (
+                <div
+                  key={d.id}
+                  data-testid="draft-card"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-[24px] bg-white p-4 shadow-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-extrabold text-[#1D1C1A]">{d.topic}</div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-[#8C837A]">
+                      <span>
+                        {d.posts.length} post(s) · {d.postType}
+                        {d.personas.length ? ` · ${d.personas.slice(0, 2).join(', ')}` : ''}
+                      </span>
+                      {d.dripPublishedCount > 0 && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-800">
+                          {d.dripPublishedCount}/{d.posts.length} already sent
+                        </span>
+                      )}
+                      {attachedImgs.length > 0 && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                          {attachedImgs.length} visual(s)
+                        </span>
+                      )}
+                    </div>
+                    {attachedImgs.length > 0 && (
+                      <div className="mt-2 flex items-center gap-1.5">
+                        {attachedImgs.slice(0, 4).map((url, idx) => (
+                          <img
+                            key={`${d.id}_thumb_${idx}`}
+                            src={url}
+                            alt={`Draft ${d.topic} visual ${idx + 1}`}
+                            className="h-12 w-10 rounded-lg border border-[#EFE9E0] object-cover"
+                          />
+                        ))}
+                        {attachedImgs.length > 4 && (
+                          <span className="rounded-lg bg-[#FAF7F2] px-2 py-1 text-[10px] font-bold text-[#6E655D]">
+                            +{attachedImgs.length - 4}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (d.postType === 'thread' && Array.isArray(d.posts) && d.posts.length >= 6) {
-                        setSelectedSahabahDraft(d);
-                        setTab('sahabah');
-                      } else {
-                        setTopic(d.topic);
-                        setGeneratedPosts(d.posts);
-                        setSelectedPersonas(d.personas);
-                        setPostType(d.postType);
-                        setTab('compose');
-                      }
-                    }}
-                    className="rounded-xl bg-[#FAF7F2] px-3 py-1.5 text-xs font-bold"
-                  >
-                    Edit
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          d.postType === 'thread' &&
+                          Array.isArray(d.posts) &&
+                          (d.posts.length >= 6 || attachedImgs.length > 0)
+                        ) {
+                          setSelectedSahabahDraft(d);
+                          setTab('sahabah');
+                        } else {
+                          setTopic(d.topic);
+                          setGeneratedPosts(d.posts);
+                          setSelectedPersonas(d.personas);
+                          setPostType(d.postType);
+                          setTab('compose');
+                        }
+                      }}
+                      className="rounded-xl bg-[#FAF7F2] px-3 py-1.5 text-xs font-bold"
+                    >
+                      Edit
+                    </button>
+                    {d.dripPublishedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDialog({
+                            title: 'Start Over?',
+                            description: `Forget that ${d.dripPublishedCount} post(s) were already sent? Publishing will then create a whole new thread. Posts already on Threads are not deleted.`,
+                            confirmLabel: 'Yes, Start Over',
+                            variant: 'primary',
+                            onConfirm: async () => {
+                              setConfirmBusy(true);
+                              try {
+                                await apiFetch(`/api/threads/drafts/${d.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ resetDrip: true }),
+                                });
+                                await loadDrafts();
+                              } catch (err) {
+                                onApiError?.(err);
+                              } finally {
+                                setConfirmDialog(null);
+                                setConfirmBusy(false);
+                              }
+                            },
+                          })
+                        }
+                        className="rounded-xl bg-[#FAF7F2] px-3 py-1.5 text-xs font-bold"
+                      >
+                        Start Over
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2636,7 +2714,8 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
                           setConfirmBusy(true);
                           try {
                             const useDrip =
-                              d.postType === 'thread' && Array.isArray(d.posts) && d.posts.length >= 3;
+                              d.dripPublishedCount > 0 ||
+                              (d.postType === 'thread' && Array.isArray(d.posts) && d.posts.length >= 3);
                             const res = await apiFetch(
                               useDrip ? '/api/threads/sahabah/publish-drip' : '/api/threads/publish',
                               {
@@ -2691,11 +2770,12 @@ export function AdminThreadsPosting({ products = [], onStatusBanner, onApiError 
                     }}
                     className="rounded-xl bg-[#1E1D1B] px-3 py-1.5 text-xs font-bold text-white"
                   >
-                    Publish
+                    {d.dripPublishedCount > 0 ? 'Resume' : 'Publish'}
                   </button>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

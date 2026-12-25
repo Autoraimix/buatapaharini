@@ -10,16 +10,25 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import cron from 'node-cron';
+import Layer from 'express/lib/router/layer.js';
 import db, { hashPassword, verifyPassword } from './db.js';
 import { seedIfEmpty } from './seed.js';
 import { fetchProductMetadata } from './priceFetcher.js';
 import { queryProducts } from './search.js';
 import { createMarketingRouter } from './routes/marketing.js';
+import { createVideoGeneratorRouter } from './routes/videoGenerator.js';
 import { generateSmartSearchTags, inferCategorySlug, parseTagList } from '../src/utils/autoTags.js';
 import { processThreadsQueue } from './ai/threadsQueue.js';
 import { processReplyQueue } from './ai/threadsReplies.js';
-import { generateDailyAutoPosts } from './ai/autoPost.js';
+import { catchUpDailyAutoPosts } from './ai/autoPost.js';
 import { startTokenRefreshSchedule, checkAndRefreshExpiringTokens } from './ai/threadsToken.js';
+import {
+  backfillHistoricalActivityLogs,
+  clearActivityLogs,
+  createActivityLoggerMiddleware,
+  queryActivityLogs,
+  recordActivityLog,
+} from './activityLog.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +40,17 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 // Ensure initial categories & sample products exist if DB is empty
 seedIfEmpty({ force: false });
+backfillHistoricalActivityLogs();
+
+// Express 4 ignores rejected async handlers, and Node then exits on the unhandled rejection
+Layer.prototype.handle_request = function handleRequest(req, res, next) {
+  if (this.handle.length > 3) return next();
+  try {
+    this.handle(req, res, next)?.catch?.(next);
+  } catch (err) {
+    next(err);
+  }
+};
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -38,6 +58,7 @@ const PRICE_SYNC_TTL_MINUTES = Number(process.env.PRICE_SYNC_TTL_MINUTES || 360)
 
 app.use(cors());
 app.use(express.json({ limit: '75mb' }));
+app.use(createActivityLoggerMiddleware());
 app.use('/uploads', express.static(UPLOADS_DIR));
 
 const upload = multer({
@@ -171,12 +192,15 @@ function sanitizeProductInput(body, existing = null, fallbackCode = null) {
     return Math.min(5, Math.max(1, Number(n.toFixed(1))));
   };
 
+  // CSV cells arrive as strings, so "0" must count as off
+  const toFlag = (v) => (v && !['0', 'false', 'no'].includes(String(v).trim().toLowerCase()) ? 1 : 0);
+
   const platformFields = {};
   const activeRatings = [];
 
   for (const pl of PLATFORMS) {
     const url = String(body[`${pl}_url`] ?? existing?.[`${pl}_url`] ?? '').trim();
-    const price = url ? toNum(body[`${pl}_price`], existing?.[`${pl}_price`] ?? null) : null;
+    const price = url ? toNum(body[`${pl}_price`] === undefined ? existing?.[`${pl}_price`] : body[`${pl}_price`]) : null;
     const status = String(
       body[`${pl}_price_status`] ?? existing?.[`${pl}_price_status`] ?? 'manual'
     );
@@ -245,15 +269,11 @@ function sanitizeProductInput(body, existing = null, fallbackCode = null) {
     reliability_verified:
       body.reliability_verified === undefined
         ? existing?.reliability_verified ?? 1
-        : body.reliability_verified
-          ? 1
-          : 0,
+        : toFlag(body.reliability_verified),
     is_featured:
       body.is_featured === undefined
         ? existing?.is_featured ?? 0
-        : body.is_featured
-          ? 1
-          : 0,
+        : toFlag(body.is_featured),
   };
 }
 
@@ -286,7 +306,7 @@ app.get('/api/notifications', (_req, res) => {
 });
 
 app.get('/api/store-info', (_req, res) => {
-  const rows = db.prepare('SELECT key, value FROM settings WHERE key != ?').all('admin_pin_hash');
+  const rows = db.prepare("SELECT key, value FROM settings WHERE key LIKE 'store_%'").all();
   const settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   const categories = db.prepare('SELECT * FROM categories ORDER BY sort_order ASC, id ASC').all();
   const stats = db
@@ -795,11 +815,14 @@ app.post('/api/admin/import', requireAdmin, (req, res) => {
   const skipped = [];
   let nextNum = getNextCodeNumber();
 
+  const findByCode = db.prepare('SELECT * FROM products WHERE code = ?');
   const tx = db.transaction((rows) => {
     for (let i = 0; i < rows.length; i++) {
-      const hasCode = String(rows[i]?.code || '').trim().length > 0;
+      const code = String(rows[i]?.code || '').trim();
+      const hasCode = code.length > 0;
       const fallbackCode = `#${String(nextNum).padStart(3, '0')}`;
-      const item = sanitizeProductInput(rows[i], null, fallbackCode);
+      // Columns missing from the file (the CSV export has no gallery) keep their stored values
+      const item = sanitizeProductInput(rows[i], hasCode ? findByCode.get(code) : null, fallbackCode);
       if (!item.title || !hasAtLeastOnePlatformLink(item)) {
         skipped.push({
           row: i + 1,
@@ -869,7 +892,7 @@ app.get('/api/admin/export', requireAdmin, (req, res) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="beliapaharini-export-${new Date().toISOString().slice(0, 10)}.csv"`
+      `attachment; filename="buatapaharini-export-${new Date().toISOString().slice(0, 10)}.csv"`
     );
     return res.send(lines.join('\n'));
   }
@@ -1455,9 +1478,25 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
             imageCount: (msg.data.localImages || msg.data.images || []).length,
             heroImage: saved.product?.image_url,
           });
+          recordActivityLog({
+            status: 'success',
+            category: 'chrome',
+            actor: 'chrome-sync',
+            action: `Chrome Bulk Sync ${saved.action === 'updated' ? 'Updated' : 'Created'}${saved.product?.code ? ` • ${saved.product.code}` : ''}`,
+            message: `${msg.data.title || saved.product?.title || msg.url}${msg.data.price ? ` (RM ${msg.data.price})` : ''}`,
+            metadata: { url: msg.url, platform: msg.platform, action: saved.action, code: saved.product?.code, price: msg.data.price },
+          });
         } catch (dbErr) {
           chromeSyncJob.failed++;
           chromeSyncJob.results.push({ url: msg.url, ok: false, error: dbErr.message });
+          recordActivityLog({
+            status: 'error',
+            category: 'chrome',
+            actor: 'chrome-sync',
+            action: 'Chrome Bulk Sync Save Failed',
+            message: `${msg.url}: ${dbErr.message}`,
+            metadata: { url: msg.url, platform: msg.platform },
+          });
         }
       } else {
         chromeSyncJob.failed++;
@@ -1465,6 +1504,14 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
           url: msg.url,
           ok: false,
           error: msg.error || 'Extraction failed',
+        });
+        recordActivityLog({
+          status: 'error',
+          category: 'chrome',
+          actor: 'chrome-sync',
+          action: 'Chrome Bulk Sync Item Failed',
+          message: `${msg.url}: ${msg.error || 'Extraction failed'}`,
+          metadata: { url: msg.url, platform: msg.platform },
         });
       }
       saveChromeJobState();
@@ -1476,12 +1523,27 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
       chromeSyncJob.pauseReason = msg.reason || 'Verification required in Chrome.';
       chromeSyncJob.remainingUrls = uniqueUrls.slice(msg.index || 0);
       chromeSyncJob.currentUrl = '';
+      recordActivityLog({
+        status: 'error',
+        category: 'chrome',
+        actor: 'chrome-sync',
+        action: 'Chrome Bulk Sync Paused (Verification)',
+        message: chromeSyncJob.pauseReason,
+        metadata: { remaining: chromeSyncJob.remainingUrls.length },
+      });
       saveChromeJobState();
     } else if (msg.event === 'error') {
       chromeSyncJob.error = msg.error || 'Chrome sync error';
       chromeSyncJob.running = false;
       chromeSyncJob.waitingUser = false;
       chromeSyncJob.waitMessage = '';
+      recordActivityLog({
+        status: 'error',
+        category: 'chrome',
+        actor: 'chrome-sync',
+        action: 'Chrome Bulk Sync Worker Error',
+        message: chromeSyncJob.error,
+      });
       saveChromeJobState();
     }
   });
@@ -1491,6 +1553,10 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
     stderrBuf += chunk.toString();
   });
 
+  child.on('error', (err) => {
+    chromeSyncJob.error = `Could not start Python: ${err.message}`;
+  });
+
   child.on('close', (code) => {
     chromeSyncJob.running = false;
     chromeSyncJob.waitingUser = false;
@@ -1498,6 +1564,24 @@ app.post('/api/admin/chrome/sync-start', requireAdmin, async (req, res) => {
     chromeSyncJob.child = null;
     if (!chromeSyncJob.paused && code !== 0 && code !== 2 && !chromeSyncJob.error && stderrBuf) {
       chromeSyncJob.error = stderrBuf.trim().slice(0, 300);
+    }
+    if (!chromeSyncJob.paused && chromeSyncJob.error) {
+      recordActivityLog({
+        status: 'error',
+        category: 'chrome',
+        actor: 'chrome-sync',
+        action: 'Chrome Bulk Sync Crashed',
+        message: chromeSyncJob.error,
+      });
+    } else if (chromeSyncJob.completed > 0) {
+      recordActivityLog({
+        status: chromeSyncJob.failed > 0 && chromeSyncJob.succeeded === 0 ? 'error' : 'success',
+        category: 'chrome',
+        actor: 'chrome-sync',
+        action: `Chrome Bulk Sync Finished (${chromeSyncJob.succeeded}/${chromeSyncJob.total} succeeded)`,
+        message: `Completed ${chromeSyncJob.completed}/${chromeSyncJob.total} (${chromeSyncJob.succeeded} succeeded, ${chromeSyncJob.failed} failed)`,
+        metadata: { total: chromeSyncJob.total, succeeded: chromeSyncJob.succeeded, failed: chromeSyncJob.failed },
+      });
     }
     saveChromeJobState();
     try {
@@ -1625,6 +1709,9 @@ app.post('/api/admin/chrome/extract-one', requireAdmin, async (req, res) => {
       });
       child.stderr.on('data', (c) => {
         stderrBuf += c.toString();
+      });
+      child.on('error', (err) => {
+        errorEvent = { error: `Could not start Python: ${err.message}` };
       });
       child.on('close', () => {
         finish({ resultEvent, pausedEvent, errorEvent, stderrBuf });
@@ -1798,7 +1885,48 @@ app.post('/api/admin/chrome-extension/import', requireAdmin, async (req, res) =>
   });
 });
 
+app.get('/api/admin/activity-logs', requireAdmin, (req, res) => {
+  const result = queryActivityLogs({
+    status: req.query.status ? String(req.query.status) : 'all',
+    category: req.query.category ? String(req.query.category) : 'all',
+    q: req.query.q ? String(req.query.q) : '',
+    page: req.query.page ? Number(req.query.page) : 1,
+    limit: req.query.limit ? Number(req.query.limit) : 25,
+  });
+  res.json(result);
+});
+
+app.post('/api/admin/activity-logs/client', requireAdmin, (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const log = recordActivityLog({
+    status: body.status === 'error' ? 'error' : 'success',
+    category: body.category || 'ai',
+    action: String(body.action || 'Client Activity').slice(0, 160),
+    message: String(body.message || '').slice(0, 600),
+    actor: req.adminUser || 'extension',
+    method: 'CLIENT',
+    path: String(body.path || '/client/gemini-extension').slice(0, 200),
+    metadata: body.metadata || null,
+  });
+  res.status(201).json({ ok: true, log });
+});
+
+app.delete('/api/admin/activity-logs', requireAdmin, (req, res) => {
+  const deleted = clearActivityLogs({
+    status: req.query.status ? String(req.query.status) : 'all',
+  });
+  res.json({ ok: true, deleted });
+});
+
 app.use('/api', createMarketingRouter({ requireAdmin, uploadsDir: UPLOADS_DIR }));
+app.use('/api/video', createVideoGeneratorRouter({ requireAdmin }));
+
+app.use('/api', (err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status || (err instanceof multer.MulterError ? 400 : 500);
+  if (status >= 500) console.error('[api] Unhandled error:', err);
+  res.status(status).json({ error: err.message || 'Request failed' });
+});
 
 // Serve built PWA frontend in production
 if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
@@ -1824,7 +1952,7 @@ if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
 }
 
 const server = app.listen(PORT, () => {
-  console.log(`BeliApaHarini API running on http://localhost:${PORT}`);
+  console.log(`BuatApaHarini API running on http://localhost:${PORT}`);
   startTokenRefreshSchedule();
 
   // Hourly scheduled posts queue
@@ -1837,10 +1965,11 @@ const server = app.listen(PORT, () => {
     processReplyQueue().catch((err) => console.error('[cron] processReplyQueue error:', err));
   });
 
-  // Daily auto-post generator at 00:00
-  cron.schedule('0 0 * * *', () => {
-    generateDailyAutoPosts().catch((err) => console.error('[cron] generateDailyAutoPosts error:', err));
-  });
+  // Daily auto-post generator: runs once per day, at 00:00 or as soon as the PC is back on
+  const runAutoPosts = () =>
+    catchUpDailyAutoPosts().catch((err) => console.error('[cron] catchUpDailyAutoPosts error:', err));
+  runAutoPosts();
+  cron.schedule('0 * * * *', runAutoPosts);
 
   // Daily expiring token check at 08:00
   cron.schedule('0 8 * * *', () => {

@@ -160,7 +160,7 @@ function updateTargetSelectionUi() {
   }
   categoryField.classList.remove('hidden');
   targetAttachedInfo.classList.add('hidden');
-  saveBtn.textContent = 'Save Product to BeliApaHarini';
+  saveBtn.textContent = 'Save Product to BuatApaHarini';
 }
 
 async function loadCatalogAndCategories() {
@@ -309,10 +309,10 @@ loginForm.addEventListener('submit', async (e) => {
     await loadCatalogAndCategories();
     showBanner('success', 'Signed in! Ready to save or attach store links.');
   } catch (err) {
-    showBanner('error', err.message || 'Could not reach BeliApaHarini server.');
+    showBanner('error', err.message || 'Could not reach BuatApaHarini server.');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Sign In to BeliApaHarini';
+    btn.textContent = 'Sign In to BuatApaHarini';
   }
 });
 
@@ -336,7 +336,7 @@ productForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   hideBanner();
   if (!state.token) {
-    showBanner('error', 'Please sign in to your BeliApaHarini server above first.');
+    showBanner('error', 'Please sign in to your BuatApaHarini server above first.');
     return;
   }
 

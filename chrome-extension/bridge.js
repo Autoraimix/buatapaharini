@@ -8,7 +8,7 @@
         {
           type: 'BAH_EXTENSION_PONG',
           requestId,
-          version: '1.2.0',
+          version: '1.2.3',
           capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images'],
         },
         '*'

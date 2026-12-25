@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import * as cheerio from 'cheerio';
+import { selectAll, selectOne } from 'css-select';
+import { DomUtils, parseDocument } from 'htmlparser2';
 
 const BLOCK_SIGNALS = [
   'captcha',
@@ -85,11 +86,11 @@ async function fetchViaShopeeAffiliateApi(itemId) {
   }
 }
 
-function extractFromJsonLd($) {
+function extractFromJsonLd(doc) {
   const results = { price: null, title: null, image: null, rating: null };
-  $('script[type="application/ld+json"]').each((_, el) => {
+  for (const el of selectAll('script[type="application/ld+json"]', doc)) {
     try {
-      const parsed = JSON.parse($(el).text());
+      const parsed = JSON.parse(DomUtils.textContent(el));
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
         if (!item || typeof item !== 'object') continue;
@@ -123,7 +124,7 @@ function extractFromJsonLd($) {
     } catch {
       // Ignore malformed JSON-LD blocks
     }
-  });
+  }
   return results;
 }
 
@@ -234,24 +235,29 @@ export async function fetchProductMetadata(url) {
       };
     }
 
-    const $ = cheerio.load(html);
-    const jsonLd = extractFromJsonLd($);
+    const doc = parseDocument(html);
+    const metaContent = (selector) => selectOne(selector, doc)?.attribs.content;
+    const textOf = (selector) => {
+      const el = selectOne(selector, doc);
+      return el ? DomUtils.textContent(el) : '';
+    };
+    const jsonLd = extractFromJsonLd(doc);
 
     const ogTitle =
-      $('meta[property="og:title"]').attr('content') ||
-      $('meta[name="twitter:title"]').attr('content') ||
-      $('title').text() ||
+      metaContent('meta[property="og:title"]') ||
+      metaContent('meta[name="twitter:title"]') ||
+      textOf('title') ||
       null;
 
     const ogImage =
-      $('meta[property="og:image"]').attr('content') ||
-      $('meta[name="twitter:image"]').attr('content') ||
+      metaContent('meta[property="og:image"]') ||
+      metaContent('meta[name="twitter:image"]') ||
       null;
 
     const domSalePrice =
-      parsePriceNumber($('.pdp-v2-product-price-content-salePrice-amount').first().text()) ??
-      parsePriceNumber($('.pdp-price_type_normal').not('.pdp-price_type_deleted').first().text()) ??
-      parsePriceNumber($('.pdp-price_color_orange').not('.pdp-price_type_deleted').first().text());
+      parsePriceNumber(textOf('.pdp-v2-product-price-content-salePrice-amount')) ??
+      parsePriceNumber(textOf('.pdp-price_type_normal:not(.pdp-price_type_deleted)')) ??
+      parsePriceNumber(textOf('.pdp-price_color_orange:not(.pdp-price_type_deleted)'));
 
     let scriptSalePrice = null;
     const saleMatch =
@@ -262,15 +268,15 @@ export async function fetchProductMetadata(url) {
     }
 
     const metaPrice =
-      parsePriceNumber($('meta[property="product:price:amount"]').attr('content')) ??
-      parsePriceNumber($('meta[property="og:price:amount"]').attr('content')) ??
-      parsePriceNumber($('meta[name="twitter:data1"]').attr('content'));
+      parsePriceNumber(metaContent('meta[property="product:price:amount"]')) ??
+      parsePriceNumber(metaContent('meta[property="og:price:amount"]')) ??
+      parsePriceNumber(metaContent('meta[name="twitter:data1"]'));
 
     let textPrice = null;
     const descText =
-      ($('meta[property="og:description"]').attr('content') || '') +
+      (metaContent('meta[property="og:description"]') || '') +
       ' ' +
-      ($('meta[name="description"]').attr('content') || '');
+      (metaContent('meta[name="description"]') || '');
     const rmMatch = descText.match(/(?:RM|MYR)\s?(\d+(?:,\d{3})*(?:\.\d{1,2})?)/i);
     if (rmMatch) {
       textPrice = parsePriceNumber(rmMatch[1]);

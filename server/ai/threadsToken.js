@@ -1,4 +1,5 @@
 import db from '../db.js';
+import { recordActivityLog } from '../activityLog.js';
 
 const DB_KEY = 'threads_system_token';
 const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -107,6 +108,29 @@ export async function refreshUserToken(currentToken) {
   return data.access_token;
 }
 
+function logTokenRefreshOutcome(label, refreshed, failed, errors) {
+  if (refreshed > 0) {
+    recordActivityLog({
+      status: 'success',
+      category: 'threads',
+      actor: 'cron-token',
+      action: `${label} (${refreshed})`,
+      message: `Refreshed ${refreshed} token(s)`,
+      metadata: { refreshed, failed },
+    });
+  }
+  if (failed > 0) {
+    recordActivityLog({
+      status: 'error',
+      category: 'threads',
+      actor: 'cron-token',
+      action: `${label} Failed (${failed})`,
+      message: errors.join('; ').slice(0, 500) || `Failed refreshing ${failed} token(s)`,
+      metadata: { refreshed, failed },
+    });
+  }
+}
+
 export async function refreshAllUserAccountTokens() {
   const accounts = db
     .prepare('SELECT id, username, api_key FROM thread_accounts WHERE api_key IS NOT NULL')
@@ -211,6 +235,8 @@ export async function checkAndRefreshExpiringTokens() {
       errors.push(`@${account.username}: ${err.message}`);
     }
   }
+
+  logTokenRefreshOutcome('Expiring Threads Tokens Refreshed', refreshed, failed, errors);
 
   return { refreshed, failed, errors };
 }

@@ -53,7 +53,7 @@ async function waitForServer(url, timeoutMs = 10000) {
 }
 
 async function run() {
-  console.log('\n=== BeliApaHarini Full-Stack QA Suite ===\n');
+  console.log('\n=== BuatApaHarini Full-Stack QA Suite ===\n');
 
   // 1. Production Build & PWA Check
   console.log('1. Checking Vite Production Build & PWA assets...');
@@ -741,6 +741,171 @@ async function run() {
       headlessRun.stdout + headlessRun.stderr
     );
 
+    // Activity Log API checks (auth, history summary, status filtering, client activity logging)
+    const unauthLogs = await fetch(`${BASE_URL}/api/admin/activity-logs`);
+    assert(unauthLogs.status === 401, 'Activity logs endpoint requires admin auth');
+
+    const logsRes = await fetch(`${BASE_URL}/api/admin/activity-logs?limit=100`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    assert(
+      logsRes.summary?.total > 10 &&
+        logsRes.summary?.successCount > 0 &&
+        logsRes.summary?.errorCount > 0 &&
+        !JSON.stringify(logsRes).includes('qa_password_123'),
+      'Activity logs record both success and error events without leaking raw passwords',
+      JSON.stringify(logsRes.summary)
+    );
+
+    const successLogsRes = await fetch(`${BASE_URL}/api/admin/activity-logs?status=success&limit=50`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    const errorLogsRes = await fetch(`${BASE_URL}/api/admin/activity-logs?status=error&limit=50`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    assert(
+      successLogsRes.items?.length > 0 &&
+        successLogsRes.items.every((it) => it.status === 'success') &&
+        errorLogsRes.items?.length > 0 &&
+        errorLogsRes.items.every((it) => it.status === 'error'),
+      'Activity logs ?status=success and ?status=error filters return matching statuses only'
+    );
+
+    const clientLogRes = await fetch(`${BASE_URL}/api/admin/activity-logs/client`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        status: 'success',
+        category: 'ai',
+        action: 'QA Gemini Client Activity',
+        message: 'Simulated Gemini extension run recorded cleanly',
+      }),
+    });
+    const aiLogsRes = await fetch(`${BASE_URL}/api/admin/activity-logs?category=ai&limit=20`, {
+      headers: authHeaders,
+    }).then((r) => r.json());
+    assert(
+      clientLogRes.status === 201 &&
+        aiLogsRes.items?.some((it) => it.action === 'QA Gemini Client Activity'),
+      'Client activity log endpoint records AI/Gemini events into category=ai'
+    );
+
+    // Media Hosting unit tests (public HTTPS URL validation, WebP->JPEG conversion, PUBLIC_BASE_URL & customUploader staging)
+    const { isPublicHttpsUrl, normalizeImageBufferForThreads, ensurePublicMediaUrl } = await import(
+      '../../server/ai/mediaHosting.js'
+    );
+    assert(
+      !isPublicHttpsUrl('http://localhost:3001/api/uploads/a.jpg') &&
+        !isPublicHttpsUrl('http://127.0.0.1:3001/uploads/a.jpg') &&
+        !isPublicHttpsUrl('/api/uploads/a.jpg') &&
+        isPublicHttpsUrl('https://files.catbox.moe/abc.jpg'),
+      'isPublicHttpsUrl rejects localhost/relative paths and accepts public HTTPS URLs'
+    );
+
+    const webpGen = spawnSync(
+      'python',
+      ['-c', 'import io, sys; from PIL import Image; b=io.BytesIO(); Image.new("RGB",(32,32),(245,140,86)).save(b,format="WEBP"); sys.stdout.buffer.write(b.getvalue())'],
+      { encoding: null }
+    );
+    const normWebp = normalizeImageBufferForThreads(webpGen.stdout, 'test-gemini.png');
+    assert(
+      webpGen.status === 0 &&
+        normWebp.converted === true &&
+        normWebp.mime === 'image/jpeg' &&
+        normWebp.buffer[0] === 0xff &&
+        normWebp.buffer[1] === 0xd8 &&
+        normWebp.buffer[2] === 0xff,
+      'normalizeImageBufferForThreads converts WebP bytes into Threads-compatible JPEG'
+    );
+
+    const qaThreadsDir = path.join(ROOT, 'public', 'uploads', 'threads');
+    fs.mkdirSync(qaThreadsDir, { recursive: true });
+    const qaTmpImgName = `qa_stage_${Date.now()}.png`;
+    const qaTmpImgPath = path.join(qaThreadsDir, qaTmpImgName);
+    fs.writeFileSync(qaTmpImgPath, webpGen.stdout);
+    const prevPubBase = process.env.PUBLIC_BASE_URL;
+    try {
+      process.env.PUBLIC_BASE_URL = 'https://example.com';
+      const rewritten = await ensurePublicMediaUrl(`http://localhost:3001/api/uploads/${qaTmpImgName}`, {
+        uploadsDir: path.join(ROOT, 'public', 'uploads'),
+      });
+      delete process.env.PUBLIC_BASE_URL;
+      let uploaderMeta = null;
+      const staged = await ensurePublicMediaUrl(`http://localhost:3001/api/uploads/${qaTmpImgName}`, {
+        uploadsDir: path.join(ROOT, 'public', 'uploads'),
+        customUploader: async (info) => {
+          uploaderMeta = info;
+          return 'https://cdn.example.com/staged-qa.jpg';
+        },
+      });
+      assert(
+        rewritten === `https://example.com/api/uploads/${qaTmpImgName}` &&
+          staged === 'https://cdn.example.com/staged-qa.jpg' &&
+          uploaderMeta?.mime === 'image/jpeg' &&
+          uploaderMeta?.converted === true,
+        'ensurePublicMediaUrl supports PUBLIC_BASE_URL rewrite and customUploader staging with WebP->JPEG conversion'
+      );
+    } finally {
+      if (prevPubBase === undefined) delete process.env.PUBLIC_BASE_URL;
+      else process.env.PUBLIC_BASE_URL = prevPubBase;
+      try {
+        fs.unlinkSync(qaTmpImgPath);
+      } catch {}
+    }
+
+    // Sahabah Full-Story Visuals + Promo Exclusion API/Unit checks
+    const { isPromoSellingPost, sanitizeShortMalayText, summarizeThreadBeatForTornNote } = await import(
+      '../../server/ai/sahabahStory.js'
+    );
+    const cleanTorn1 = summarizeThreadBeatForTornNote(
+      'Ekonomi Makkah terus tercekik! Syarat yang dikenakan oleh pembesar Quraisy terlalu berat.'
+    );
+    const cleanTorn2 = sanitizeShortMalayText(
+      'Keberanian luar biasa bila beliau terus melangkah dan',
+      6,
+      'KEBERANIAN LUAR BIASA'
+    );
+    assert(
+      cleanTorn1 === 'Ekonomi Makkah terus tercekik!' &&
+        !/\b(yang|dan|untuk|bila|di|ke|dari)\b$/i.test(cleanTorn1) &&
+        !/\b(yang|dan|untuk|bila|di|ke|dari)\b$/i.test(cleanTorn2),
+      `tornNote summary & sanitizer never leave hanging words like "SYARAT YANG" (got "${cleanTorn1}" / "${cleanTorn2}")`
+    );
+    assert(
+      isPromoSellingPost('Pause iklan kejap geng, beli dekat sini') === true &&
+        isPromoSellingPost('Shopee: https://s.shopee.com.my/5AuVnjKY6y') === true &&
+        isPromoSellingPost('Lazada: https://s.lazada.com.my/s.abc123') === true &&
+        isPromoSellingPost('Thread 4: Saidina Umar membuka pintu rumah gabenor Homs.') === false &&
+        isPromoSellingPost('References: Hayatus Sahabah (Jilid 2)') === false,
+      'isPromoSellingPost detects Shopee/Lazada/promo threads while preserving normal story & reference posts'
+    );
+
+    const fifteenPosts = Array.from({ length: 15 }, (_, idx) => ({
+      content:
+        idx === 6
+          ? 'Pause iklan kejap geng — korang boleh lah try beli dekat sini Shopee: https://s.shopee.com.my/abc123 Lazada: https://s.lazada.com.my/xyz789'
+          : `Thread ${idx + 1}: Kisah Saidina al-Bara bin Malik menggempur benteng Musaylimah.`,
+    }));
+    const fullPromptsRes = await fetch(`${BASE_URL}/api/threads/sahabah/image-prompts`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        topic: 'Kisah Sahabat',
+        sahabahName: "Al-Bara' ibn Malik",
+        posts: fifteenPosts,
+        hasReferenceImage: false,
+      }),
+    }).then((r) => r.json());
+    assert(
+      fullPromptsRes.ok === true &&
+        Array.isArray(fullPromptsRes.prompts) &&
+        fullPromptsRes.prompts.length === 14 &&
+        fullPromptsRes.prompts.every((p) => p.index !== 6) &&
+        Array.isArray(fullPromptsRes.excludedPromoIndices) &&
+        fullPromptsRes.excludedPromoIndices.includes(6),
+      `image-prompts generates 14/15 prompts and excludes selling/promo thread #7 (got ${fullPromptsRes.prompts?.length}, excluded=${JSON.stringify(fullPromptsRes.excludedPromoIndices)})`
+    );
+
     // Logout test
     const logoutRes = await fetch(`${BASE_URL}/api/admin/logout`, {
       method: 'POST',
@@ -798,8 +963,8 @@ with sync_playwright() as p:
 
     admin_btn_count = page.locator("aside").get_by_text("Admin").count()
     assert admin_btn_count == 0, f"Admin button should be hidden on PC sidebar, found {admin_btn_count}"
-    assert page.locator("aside").get_by_text("BeliApaHarini").is_visible(), "Brand name BeliApaHarini must appear in sidebar"
-    assert "BeliApaHarini" in page.title(), f"Page title must include BeliApaHarini, got {page.title()}"
+    assert page.locator("aside").get_by_text("BuatApaHarini").is_visible(), "Brand name BuatApaHarini must appear in sidebar"
+    assert "BuatApaHarini" in page.title(), f"Page title must include BuatApaHarini, got {page.title()}"
 
     cols = page.eval_on_selector("main .grid", "el => getComputedStyle(el).gridTemplateColumns.split(' ').length")
     assert cols == 5, f"PC Home should have 5 products per row, got {cols}"
@@ -978,7 +1143,7 @@ with sync_playwright() as p:
       window.addEventListener('message', (ev) => {
         if (ev.source !== window || !ev.data || typeof ev.data !== 'object') return;
         if (ev.data.type === 'BAH_EXTENSION_PING') {
-          window.postMessage({ type: 'BAH_EXTENSION_PONG', requestId: ev.data.requestId, version: '1.2.0', capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images'] }, '*');
+          window.postMessage({ type: 'BAH_EXTENSION_PONG', requestId: ev.data.requestId, version: '1.2.2', capabilities: ['clipper', 'gemini-web-story', 'gemini-web-images'] }, '*');
         } else if (ev.data.type === 'BAH_GEMINI_STORY_START') {
           window.__qaGeminiCalls.push(ev.data.payload);
           const mockThreads = {
@@ -1013,7 +1178,7 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Sahabah Stories").click()
     page.wait_for_timeout(400)
     assert page.get_by_text("Hayatus Sahabah Storyteller").is_visible(), "Sahabah Stories heading must appear in AI Posting"
-    assert page.get_by_text("Gemini Extension Ready (v1.2.0)").is_visible(), "Extension Ready pill must detect bridge"
+    assert page.get_by_text("Gemini Extension Ready (v1.2.2)").is_visible(), "Extension Ready pill must detect bridge"
     assert page.get_by_text("endpoints (404)").count() == 0, "Backend Sahabah endpoints must NOT return 404"
     page.get_by_role("button", name="Select storyteller voice").click()
     page.wait_for_timeout(150)
@@ -1059,14 +1224,55 @@ with sync_playwright() as p:
     page.get_by_role("button", name="With Story Visuals (Gemini)").click()
     page.wait_for_timeout(150)
     page.get_by_role("button", name="Generate Story Images via Gemini").click()
-    page.get_by_role("heading", name="Gemini Story Visuals Ready").wait_for(timeout=20000)
+    page.get_by_role("heading", name="Gemini Story Visuals Ready").wait_for(timeout=30000)
     assert page.get_by_role("heading", name="Gemini Story Visuals Ready").is_visible(), "Gemini Web visual batch must attach images and show completion modal"
     page.get_by_role("button", name="Done").click()
     page.wait_for_timeout(150)
-    assert page.get_by_text("Image Attached").count() >= 2, "Generated visuals must attach to draft thread cards"
+    promo_cards = page.locator("[data-testid='sahabah-thread-card'][data-is-promo='true']")
+    story_cards = page.locator("[data-testid='sahabah-thread-card'][data-is-promo='false']")
+    assert promo_cards.count() >= 1, f"Draft must include at least 1 promo thread card, found {promo_cards.count()}"
+    assert story_cards.count() >= 10, f"Draft must include >= 10 non-promo story cards, found {story_cards.count()}"
+    assert page.get_by_text("Image Attached").count() == story_cards.count(), f"Every non-promo story thread ({story_cards.count()}) must receive an image, got {page.get_by_text('Image Attached').count()}"
+    assert promo_cards.first.get_by_text("Image Attached").count() == 0, "Promo/selling thread must NOT receive an AI image"
+    assert promo_cards.first.get_by_text("No Auto-Image").is_visible(), "Promo/selling thread must show No Auto-Image badge"
+    gemini_img_calls = page.evaluate("() => window.__qaGeminiImageCalls")
+    assert len(gemini_img_calls) >= 1 and len(gemini_img_calls[-1].get("items", [])) == story_cards.count(), f"Default All Story Threads batch must send all {story_cards.count()} non-promo items to Gemini (sent {len(gemini_img_calls[-1].get('items', [])) if gemini_img_calls else 0})"
     page.get_by_role("button", name="Clear All Images (Text Only)").click()
     page.wait_for_timeout(150)
     assert page.get_by_text("Image Attached").count() == 0, "Clear All Images must revert draft cleanly to Text Only"
+
+    # Verify 1-click Story + Visuals auto-chaining -> Drafts preview -> Reopen in Sahabah Stories editor
+    page.get_by_role("button", name="With Story Visuals (Gemini)").click()
+    page.wait_for_timeout(150)
+    assert page.get_by_label("Select initial visual batch size").is_visible(), "Initial visual batch size selector must show when With Story Visuals is selected"
+    page.get_by_role("button", name="Generate Story Draft via Gemini").click()
+    page.get_by_role("heading", name="Gemini Story Visuals Ready").wait_for(timeout=30000)
+    page.get_by_role("button", name="Done").click()
+    page.wait_for_timeout(200)
+    page.get_by_role("button", name="Drafts").click()
+    page.wait_for_timeout(300)
+    draft_card = page.locator("[data-testid='draft-card']").first
+    assert draft_card.is_visible(), "Saved Sahabah draft must appear in Drafts tab"
+    assert draft_card.get_by_text("visual(s)").is_visible(), "Draft card must display attached visual(s) badge"
+    assert draft_card.locator("img").count() >= 1, "Draft card must display generated image thumbnails"
+    draft_card.get_by_role("button", name="Edit").click()
+    page.wait_for_timeout(300)
+    assert page.get_by_text("Image Attached").count() >= 2, "Reopening draft from Drafts must preserve attached images"
+    assert page.get_by_label("Include Story Images When Publishing").is_checked(), "Reopening draft with visuals must auto-enable Include Story Images"
+
+    # Check Admin Activity Log page (Green = Success, Red = Error, status filter)
+    page.get_by_label("Admin sidebar").get_by_role("button", name="Activity Log").click()
+    page.get_by_role("heading", name="Activity Log").wait_for(timeout=5000)
+    page.wait_for_timeout(300)
+    assert page.get_by_text("Green = Success").is_visible(), "Activity Log must show Green = Success legend"
+    assert page.get_by_text("Red = Error").is_visible(), "Activity Log must show Red = Error legend"
+    assert page.locator("[data-testid='activity-log-row'][data-log-status='success']").count() >= 1, "Activity Log must display green success entries"
+    page.get_by_role("group", name="Filter by status").get_by_role("button", name="Error", exact=False).click()
+    page.wait_for_timeout(300)
+    err_rows = page.locator("[data-testid='activity-log-row'][data-log-status='error']")
+    assert err_rows.count() >= 1 and page.locator("[data-testid='activity-log-row'][data-log-status='success']").count() == 0, "Activity Log must display red error entries and Error filter must show only red error rows"
+    page.get_by_role("group", name="Filter by status").get_by_role("button", name="All", exact=False).click()
+    page.wait_for_timeout(200)
 
     # Log out cleanly via confirmation + result modal
     page.get_by_role("button", name="Log Out").click()
@@ -1152,21 +1358,104 @@ with sync_playwright() as p:
     mpage.wait_for_timeout(100)
     mpage.get_by_role("button", name="Select product promo").click()
     mpage.wait_for_timeout(100)
+    mpage.get_by_role("button", name="Select product promo").click()
+    mpage.wait_for_timeout(100)
+    mpage.locator("nav[aria-label='Admin mobile navigation']").get_by_role("button", name="Activity Log").click()
+    mpage.get_by_role("heading", name="Activity Log").wait_for(timeout=5000)
+    mpage.wait_for_timeout(250)
+    assert not mpage.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth"), "Mobile Activity Log must have zero horizontal overflow"
     mpage.get_by_role("button", name="Log Out").click()
     mpage.wait_for_timeout(150)
     mpage.get_by_role("button", name="Yes, Log Out").click()
     mpage.wait_for_timeout(250)
     mpage.get_by_role("button", name="Done").click()
 
+    # Gemini Web "Neon" Composer Submit Regression Test (Turn 2 with decoy Send feedback, delayed aria-disabled="false", and Submit arrow_upward)
+    gpage = ctx.new_page()
+    gpage.on("pageerror", lambda e: errors.append("gemini pageerror: " + str(e)))
+    gpage.set_content("""<!doctype html><html><body style="margin:0;padding:24px;height:820px;display:flex;flex-direction:column;justify-content:space-between;">
+      <div id="chat-history">
+        <user-query><div class="query-text">ROLE: Agent 1 — Islamic History Research Scholar.</div></user-query>
+        <model-response>
+          <div class="markdown">1. Sahabiyah Profile: Umm Haram bint Milhan r.a. authentic story notes with references.</div>
+          <div><button id="decoy-feedback" aria-label="Send feedback">Send feedback</button></div>
+        </model-response>
+      </div>
+      <input-area-v2 id="composer" style="display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid #ccc;border-radius:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+          <rich-textarea style="flex:1;"><div class="ql-editor ql-blank" contenteditable="true" role="textbox" style="min-height:48px;"></div></rich-textarea>
+          <button id="btn-expand" aria-label="Expand"><span class="google-symbols">open_in_full</span></button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <button id="btn-plus" aria-label="Upload file">+</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="btn-model" aria-haspopup="menu">Neon</button>
+            <button id="btn-mic" aria-label="Microphone"><span class="google-symbols">mic</span></button>
+            <button id="btn-submit" aria-label="Submit" aria-disabled="true"><span class="google-symbols">arrow_upward</span></button>
+          </div>
+        </div>
+      </input-area-v2>
+      <script>
+        window.__clicks = { feedback: 0, expand: 0, plus: 0, model: 0, mic: 0, submit: 0 };
+        document.getElementById('decoy-feedback').addEventListener('click', () => window.__clicks.feedback++);
+        document.getElementById('btn-expand').addEventListener('click', () => window.__clicks.expand++);
+        document.getElementById('btn-plus').addEventListener('click', () => window.__clicks.plus++);
+        document.getElementById('btn-model').addEventListener('click', () => window.__clicks.model++);
+        document.getElementById('btn-mic').addEventListener('click', () => window.__clicks.mic++);
+        const editor = document.querySelector('.ql-editor');
+        const submitBtn = document.getElementById('btn-submit');
+        editor.addEventListener('input', () => {
+          // Simulate delayed Angular/Quill enablement (>450ms)
+          setTimeout(() => {
+            if ((editor.innerText || '').trim().length > 0) {
+              submitBtn.setAttribute('aria-disabled', 'false');
+            }
+          }, 800);
+        });
+        submitBtn.addEventListener('click', () => {
+          if (submitBtn.getAttribute('aria-disabled') === 'true') return;
+          window.__clicks.submit++;
+          const uq = document.createElement('user-query');
+          uq.textContent = editor.innerText;
+          document.getElementById('chat-history').appendChild(uq);
+          editor.innerHTML = '';
+          editor.classList.add('ql-blank');
+          submitBtn.setAttribute('aria-disabled', 'true');
+          const stop = document.createElement('button');
+          stop.id = 'btn-stop';
+          stop.setAttribute('aria-label', 'Stop response');
+          stop.textContent = 'Stop';
+          submitBtn.parentElement.appendChild(stop);
+          setTimeout(() => {
+            stop.remove();
+            const mr = document.createElement('model-response');
+            mr.innerHTML = '<div class="markdown">{"sahabahName":"Umm Haram bint Milhan r.a.","posts":[{"content":"Thread 1"}]}</div>';
+            document.getElementById('chat-history').appendChild(mr);
+          }, 400);
+        });
+      </script>
+    </body></html>""")
+    with open(${JSON.stringify(path.join(ROOT, 'chrome-extension', 'gemini_runner.js'))}, "r", encoding="utf-8") as gf:
+        gpage.add_script_tag(content=gf.read())
+    g_res = gpage.evaluate("""async () => {
+      const out = await window.sendPromptToGeminiTab("ROLE: Agent 2 — Malaysian Threads Storyteller");
+      return { out, clicks: window.__clicks };
+    }""")
+    assert g_res["out"]["ok"] is True, f"Gemini Neon submit regression failed: {g_res}"
+    assert "Umm Haram bint Milhan" in g_res["out"]["text"], f"Expected Turn 2 response, got: {g_res['out']}"
+    assert g_res["clicks"]["submit"] == 1, f"Submit button must be clicked once, got {g_res['clicks']}"
+    assert g_res["clicks"]["feedback"] == 0 and g_res["clicks"]["model"] == 0 and g_res["clicks"]["mic"] == 0 and g_res["clicks"]["plus"] == 0 and g_res["clicks"]["expand"] == 0, f"Non-submit buttons must not be clicked: {g_res['clicks']}"
+    gpage.close()
+
     b.close()
 assert len(errors) == 0, f"Console/Page errors: {errors}"
 print("PLAYWRIGHT_QA_OK")
 `;
-    const py = spawnSync('python', ['-c', pyScript], { encoding: 'utf8' });
+    const py = spawnSync('python', ['-'], { input: pyScript, encoding: 'utf8' });
     assert(
-      py.status === 0 && py.stdout.includes('PLAYWRIGHT_QA_OK'),
+      py.status === 0 && (py.stdout || '').includes('PLAYWRIGHT_QA_OK'),
       'Headless Playwright E2E UI & layout checks pass',
-      py.stderr || py.stdout
+      py.error?.message || py.stderr || py.stdout
     );
 
     // 4. Persistent admin session check (no inactivity auto-logout)

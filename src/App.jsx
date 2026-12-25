@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   ChevronLeft,
@@ -18,7 +18,11 @@ import { ProductCard } from './components/ProductCard';
 import { ProductModal } from './components/ProductModal';
 import { SmartSearchModal } from './components/SmartSearchModal';
 import { TopPicksView } from './components/TopPicksView';
-import { AdminDashboard } from './components/AdminDashboard';
+
+// Separate chunk so shoppers never download the admin portal
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
 
 const FAVORITES_KEY = 'hja_favorites';
 const LAST_SEEN_NOTIF_KEY = 'hja_last_seen_notif_id';
@@ -74,8 +78,8 @@ function isAdminUrl() {
 export default function App() {
   const [activeTab, setActiveTab] = useState(() => (isAdminUrl() ? 'admin' : 'home')); // 'home' | 'top' | 'saved' | 'admin'
   const [storeSettings, setStoreSettings] = useState({
-    store_name: 'BeliApaHarini',
-    store_handle: '@beliapaharini',
+    store_name: 'BuatApaHarini',
+    store_handle: '@buatapaharini',
     store_tagline: 'Compare prices across online stores and find the best deal in one place.',
   });
   const [categories, setCategories] = useState([]);
@@ -227,8 +231,9 @@ export default function App() {
     try {
       const res = await fetchProducts({ sort: 'latest' });
       setAllProductsCache(res.products || []);
+      return res.products || [];
     } catch {
-      // Ignore
+      return [];
     }
   }, []);
 
@@ -283,16 +288,11 @@ export default function App() {
 
   async function handleNotificationClick(notif) {
     if (!notif?.product_id) return;
-    let found =
-      products.find((p) => p.id === notif.product_id) ||
-      allProductsCache.find((p) => p.id === notif.product_id);
-    if (!found) {
-      await loadFullCatalog();
-      await loadProducts();
-    }
-    found =
-      products.find((p) => p.id === notif.product_id) ||
-      allProductsCache.find((p) => p.id === notif.product_id);
+    const isTarget = (p) => p.id === notif.product_id;
+    const found =
+      products.find(isTarget) ||
+      allProductsCache.find(isTarget) ||
+      (await loadFullCatalog()).find(isTarget);
     if (found) {
       setSelectedProduct(found);
       setShowDropsToast(false);
@@ -377,7 +377,7 @@ export default function App() {
             <div className="flex items-center gap-2.5 px-1">
               <img
                 src="/favicon.svg"
-                alt={storeSettings.store_name || 'BeliApaHarini'}
+                alt={storeSettings.store_name || 'BuatApaHarini'}
                 className="h-9 w-9 shrink-0 rounded-xl shadow-sm"
               />
               <span className="text-lg font-extrabold tracking-tight text-white">
@@ -453,7 +453,7 @@ export default function App() {
             <div className="flex items-center gap-2.5 md:hidden">
               <img
                 src="/favicon.svg"
-                alt={storeSettings.store_name || 'BeliApaHarini'}
+                alt={storeSettings.store_name || 'BuatApaHarini'}
                 className="h-9 w-9 shrink-0 rounded-xl shadow-sm"
               />
               <h1 className="text-lg font-extrabold tracking-tight text-[#1D1C1A]">
@@ -925,18 +925,26 @@ export default function App() {
 
         {/* ADMIN TAB */}
         {activeTab === 'admin' && (
-          <AdminDashboard
-            categories={categories}
-            products={allProductsCache.length ? allProductsCache : products}
-            storeName={storeSettings.store_name}
-            onNavigateStorefront={() => navigateTab('home')}
-            onCatalogChanged={async () => {
-              await loadProducts();
-              await loadFullCatalog();
-              await loadStoreMeta();
-              await loadNotifications();
-            }}
-          />
+          <Suspense
+            fallback={
+              <p role="status" className="p-10 text-center text-sm text-[#8C837A]">
+                Loading admin...
+              </p>
+            }
+          >
+            <AdminDashboard
+              categories={categories}
+              products={allProductsCache.length ? allProductsCache : products}
+              storeName={storeSettings.store_name}
+              onNavigateStorefront={() => navigateTab('home')}
+              onCatalogChanged={async () => {
+                await loadProducts();
+                await loadFullCatalog();
+                await loadStoreMeta();
+                await loadNotifications();
+              }}
+            />
+          </Suspense>
         )}
         </div>
       </div>

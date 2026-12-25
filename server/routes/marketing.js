@@ -35,10 +35,13 @@ import {
   generateSahabahStoryViaOpenRouter,
   generateTailoredImagePrompts,
   getCoveredSahabahList,
+  isPromoSellingPost,
   parseRawStoryOutput,
   pickRandomPromoPlacement,
   resolveDefaultThreadsAccount,
 } from '../ai/sahabahStory.js';
+import { recordActivityLog } from '../activityLog.js';
+import { ensurePublicMediaUrl } from '../ai/mediaHosting.js';
 
 const THREADS_CHAR_LIMIT = 500;
 const MAX_REGEN_ATTEMPTS = 3;
@@ -79,7 +82,7 @@ function getSpreadTimesForDate(postCount, timezone, targetDateStr) {
   const actualStart =
     startUTC < now ? new Date(Math.max(now.getTime() + 20 * 60_000, startUTC.getTime())) : startUTC;
 
-  if (postCount <= 1) return [actualStart < endUTC ? actualStart : startUTC];
+  if (postCount <= 1) return [actualStart];
   if (actualStart >= endUTC) {
     return Array.from({ length: postCount }, (_, i) => new Date(actualStart.getTime() + i * 30 * 60_000));
   }
@@ -161,7 +164,7 @@ ${recentContext}
 Rules:
 - Sound like a real human posting casually on Threads — tell a brief relatable story or everyday situation first, then naturally slip in the product/link at the end (no stiff "semak di sini:" or infomercial sales pitch)
 - Use everyday Malaysian Threads wording (e.g. "CD" not "cakera", "visual" not "grafik", NO Indonesian words like "fisik"/"cek", NO formal/textbook Malay like "peminat tegar"/"keduanya", and NEVER announce your role like "Aku sebagai rider...")
-- NEVER recite raw catalog clutter (expiry dates, exact pack weights/counts like 750g x 3, SKU tags, or robotic price-comparison scripts like "compare harga di BeliApaHarini") unless explicitly asked
+- NEVER recite raw catalog clutter (expiry dates, exact pack weights/counts like 750g x 3, SKU tags, or robotic price-comparison scripts like "compare harga di BuatApaHarini") unless explicitly asked
 - Each post must be clearly different in angle and phrasing
 - Write in clean, natural language matching the persona — no code, no tokens, no hashtags
 - Keep every post under ${THREADS_CHAR_LIMIT} characters
@@ -395,9 +398,9 @@ async function createContainer(body, accessToken, retries = 4) {
   throw new Error(`Container failed: ${lastStatus} — ${lastErrText}`);
 }
 
-async function waitForContainerReady(containerId, accessToken, maxChecks = 6) {
+async function waitForContainerReady(containerId, accessToken, maxChecks = 12) {
   // Meta Threads Graph API needs a short propagation/processing gap before /threads_publish
-  await new Promise((r) => setTimeout(r, 1800));
+  await new Promise((r) => setTimeout(r, 2000));
   for (let i = 0; i < maxChecks; i++) {
     try {
       const res = await fetch(
@@ -420,8 +423,10 @@ async function waitForContainerReady(containerId, accessToken, maxChecks = 6) {
   }
 }
 
-async function publishContainer(containerId, accessToken, retries = 5) {
-  await waitForContainerReady(containerId, accessToken);
+const VIDEO_READY_CHECKS = 120; // Threads needs up to a few minutes to process a video
+
+async function publishContainer(containerId, accessToken, readyChecks = undefined, retries = 5) {
+  await waitForContainerReady(containerId, accessToken, readyChecks);
   let lastErrText = '';
   let lastStatus = 500;
   for (let attempt = 0; attempt < retries; attempt++) {
@@ -444,14 +449,25 @@ async function publishContainer(containerId, accessToken, retries = 5) {
   throw new Error(`Publish failed: ${lastStatus} — ${lastErrText}`);
 }
 
-async function publishToThreads(postsArr, accessToken, media = [], includeHashtags = true) {
+async function publishToThreads(postsArr, accessToken, media = [], includeHashtags = true, uploadsDir = null) {
   const firstText = buildPostText(postsArr[0], includeHashtags);
+  const effectiveMedia =
+    media.length > 0
+      ? await Promise.all(
+          media.map(async (m) => ({
+            ...m,
+            url: await ensurePublicMediaUrl(m.url, { uploadsDir }),
+          }))
+        )
+      : postsArr[0]?.imageUrl
+        ? [{ type: 'image', url: await ensurePublicMediaUrl(postsArr[0].imageUrl, { uploadsDir }) }]
+        : [];
   let firstContainerId;
 
-  if (media.length === 0) {
+  if (effectiveMedia.length === 0) {
     firstContainerId = await createContainer({ media_type: 'TEXT', text: firstText }, accessToken);
-  } else if (media.length === 1) {
-    const m = media[0];
+  } else if (effectiveMedia.length === 1) {
+    const m = effectiveMedia[0];
     firstContainerId = await createContainer(
       {
         media_type: m.type === 'video' ? 'VIDEO' : 'IMAGE',
@@ -462,7 +478,7 @@ async function publishToThreads(postsArr, accessToken, media = [], includeHashta
     );
   } else {
     const itemIds = await Promise.all(
-      media.map((m) =>
+      effectiveMedia.map((m) =>
         createContainer(
           {
             media_type: m.type === 'video' ? 'VIDEO' : 'IMAGE',
@@ -472,6 +488,12 @@ async function publishToThreads(postsArr, accessToken, media = [], includeHashta
           accessToken
         )
       )
+    );
+    // Threads rejects a carousel whose videos are still processing
+    await Promise.all(
+      itemIds
+        .filter((_, i) => effectiveMedia[i].type === 'video')
+        .map((id) => waitForContainerReady(id, accessToken, VIDEO_READY_CHECKS))
     );
     firstContainerId = await createContainer(
       {
@@ -483,16 +505,31 @@ async function publishToThreads(postsArr, accessToken, media = [], includeHashta
     );
   }
 
-  const firstPostId = await publishContainer(firstContainerId, accessToken);
+  const hasVideo = effectiveMedia.some((m) => m.type === 'video');
+  const firstPostId = await publishContainer(
+    firstContainerId,
+    accessToken,
+    hasVideo ? VIDEO_READY_CHECKS : undefined
+  );
 
   let replyToId = firstPostId;
   for (let i = 1; i < postsArr.length; i++) {
+    const replyImgUrl = postsArr[i]?.imageUrl
+      ? await ensurePublicMediaUrl(postsArr[i].imageUrl, { uploadsDir })
+      : null;
     const containerId = await createContainer(
-      {
-        media_type: 'TEXT',
-        text: buildPostText(postsArr[i], includeHashtags),
-        reply_to_id: replyToId,
-      },
+      replyImgUrl
+        ? {
+            media_type: 'IMAGE',
+            image_url: replyImgUrl,
+            text: buildPostText(postsArr[i], includeHashtags),
+            reply_to_id: replyToId,
+          }
+        : {
+            media_type: 'TEXT',
+            text: buildPostText(postsArr[i], includeHashtags),
+            reply_to_id: replyToId,
+          },
       accessToken
     );
     replyToId = await publishContainer(containerId, accessToken);
@@ -557,6 +594,7 @@ function formatPost(r) {
     publishedAt: r.published_at ?? null,
     errorMessage: r.error_message ?? null,
     threadsPostId: r.threads_post_id ?? null,
+    dripPublishedCount: JSON.parse(r.drip_progress || '[]').length,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -734,7 +772,7 @@ Rule 1: Keep every single post strictly under 500 characters.
 Rule 2: Respond ONLY with a raw JSON object matching the requested schema. No markdown wrappers.
 Rule 3: Write in authentic everyday Malaysian Threads/WhatsApp conversational style — casual, short, relatable. NEVER use Indonesian words ("fisik", "cek"), NEVER use textbook/skema Malay ("cakera", "grafik", "peminat tegar", "keduanya" — use everyday terms like "CD", "visual", "gila smooth", "dua-dua"), and NEVER announce your persona ("Aku sebagai rider ni...").
 Rule 4: Tell a brief, relatable everyday story or genuine moment first — never sound like a product brochure, ad copywriter, or salesperson.
-Rule 5: Do NOT dump raw catalog specs (like expiry dates, pack sizes/weights, promo prices, or scripted website promos like "compare harga di BeliApaHarini") unless explicitly requested.
+Rule 5: Do NOT dump raw catalog specs (like expiry dates, pack sizes/weights, promo prices, or scripted website promos like "compare harga di BuatApaHarini") unless explicitly requested.
 Rule 6: Keep "cta" as an empty string "" — NEVER generate a separate CTA line.${
       isThread
         ? `\nRule 7 (Multi-post Thread links): If links are provided, put the link(s) in ONLY ONE post (the LAST post — or once in the middle post if it fits naturally). All other posts in the thread must have ZERO links, URLs, or "klik link" text.`
@@ -819,7 +857,8 @@ Output Schema required:
     const filename = path.basename(req.params.filename);
     const filepath = path.join(threadsUploadsDir, filename);
     res.sendFile(filepath, (err) => {
-      if (err) res.status(404).json({ error: 'File not found' });
+      // An aborted download also lands here, after the headers were sent
+      if (err && !res.headersSent) res.status(404).json({ error: 'File not found' });
     });
   });
 
@@ -860,13 +899,14 @@ Output Schema required:
     const existing = db.prepare('SELECT * FROM threads_posts WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'Draft not found' });
 
-    const { posts, topic, scheduledAt } = req.body || {};
+    const { posts, topic, scheduledAt, resetDrip } = req.body || {};
     db.prepare(
-      'UPDATE threads_posts SET posts = ?, topic = ?, scheduled_at = ?, updated_at = ? WHERE id = ?'
+      'UPDATE threads_posts SET posts = ?, topic = ?, scheduled_at = ?, drip_progress = ?, updated_at = ? WHERE id = ?'
     ).run(
       posts ? (typeof posts === 'string' ? posts : JSON.stringify(posts)) : existing.posts,
       topic ?? existing.topic,
       scheduledAt ?? existing.scheduled_at,
+      resetDrip ? null : existing.drip_progress,
       new Date().toISOString(),
       id
     );
@@ -899,7 +939,7 @@ Output Schema required:
       errorMessage = 'THREADS_API_KEY is not configured in .env (or add a connected account in Automate Post).';
     } else {
       try {
-        publishedPostId = await publishToThreads(postsArr, threadsKey, media, includeHashtags);
+        publishedPostId = await publishToThreads(postsArr, threadsKey, media, includeHashtags, uploadsDir);
       } catch (err) {
         status = 'failed';
         errorMessage = err?.message ?? 'Unknown error';
@@ -926,7 +966,7 @@ Output Schema required:
         now
       );
 
-    if (draftId) {
+    if (draftId && status === 'success') {
       db.prepare('DELETE FROM threads_posts WHERE id = ?').run(parseInt(draftId, 10));
     }
 
@@ -1200,7 +1240,7 @@ Output Schema required:
       accounts.map(async (account) => {
         const accessToken = account.api_key || getThreadsToken();
         if (!accessToken) throw new Error('No API key configured for this account');
-        const postId = await publishToThreads(postsArr, accessToken, media, includeHashtags);
+        const postId = await publishToThreads(postsArr, accessToken, media, includeHashtags, uploadsDir);
         return { username: account.username, postId };
       })
     );
@@ -2212,8 +2252,17 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
           };
 
       if (!parsed.posts || parsed.posts.length < 2) {
+        const preview = String(rawOutput || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220);
+        console.warn(
+          `[sahabah/draft] Extraction failed (len=${String(rawOutput || '').length}, parsedPosts=${parsed.posts?.length || 0}). Preview: ${preview}`
+        );
         return res.status(400).json({
           error: 'Could not extract multi-thread posts from Gemini output. Please try again.',
+          debugPreview: preview,
+          rawLength: String(rawOutput || '').length,
         });
       }
 
@@ -2309,6 +2358,7 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
         posts = [],
         indices = [],
         hasReferenceImage = false,
+        excludePromo = true,
         geminiUrl = 'https://gemini.google.com/app',
       } = req.body || {};
 
@@ -2317,17 +2367,27 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
         return res.status(400).json({ error: 'At least 1 thread post is required.' });
       }
 
+      const shouldExcludePromo = excludePromo !== false;
+      const scopedIndices = (
+        Array.isArray(indices) && indices.length > 0 ? indices : postsArr.map((_, i) => i)
+      ).filter((i) => Number.isInteger(i) && i >= 0 && i < postsArr.length);
+      const excludedPromoIndices = shouldExcludePromo
+        ? scopedIndices.filter((i) => isPromoSellingPost(postsArr[i]))
+        : [];
+
       const prompts = await generateTailoredImagePrompts({
         topic,
         sahabahName,
         posts: postsArr,
         indices,
         hasReferenceImage: Boolean(hasReferenceImage),
+        excludePromo: shouldExcludePromo,
       });
 
       res.json({
         ok: true,
         prompts,
+        excludedPromoIndices,
         geminiUrl: String(geminiUrl || 'https://gemini.google.com/app'),
       });
     } catch (err) {
@@ -2335,39 +2395,19 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
     }
   });
 
-  function resolvePublicMediaUrl(rawUrl) {
-    const val = String(rawUrl || '').trim();
-    if (!val) return null;
-    const publicBase = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/$/, '');
-    if (val.startsWith('/')) {
-      return publicBase ? `${publicBase}${val}` : val;
-    }
-    if (/^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(val)) {
-      if (publicBase) {
-        try {
-          const parsed = new URL(val);
-          return `${publicBase}${parsed.pathname}${parsed.search}`;
-        } catch {
-          return val;
-        }
-      }
-    }
-    return val;
-  }
-
   router.post('/threads/sahabah/publish-drip', requireAdmin, async (req, res) => {
     if (sahabahDripJob.running) {
       return res.status(409).json({ error: 'Another story thread is currently publishing in the background.' });
     }
 
     const { topic, posts, personas, draftId } = req.body || {};
-    const postsArr = (typeof posts === 'string' ? JSON.parse(posts) : posts || [])
+    let postsArr = (typeof posts === 'string' ? JSON.parse(posts) : posts || [])
       .map((p) =>
         typeof p === 'string'
           ? { content: p, imageUrl: null }
           : {
               content: String(p?.content || '').trim(),
-              imageUrl: p?.imageUrl ? resolvePublicMediaUrl(p.imageUrl) : null,
+              imageUrl: p?.imageUrl ? String(p.imageUrl).trim() : null,
             }
       )
       .filter((p) => p.content.length > 0);
@@ -2376,21 +2416,40 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
       return res.status(400).json({ error: 'topic and at least 1 thread post are required.' });
     }
 
-    const hasPrivateImageUrl = postsArr.some(
-      (p) =>
-        p.imageUrl &&
-        !/^https:\/\/(?!localhost\b|127\.0\.0\.1\b|192\.168\.|10\.)/i.test(p.imageUrl)
-    );
-    if (hasPrivateImageUrl) {
+    // A stopped or failed drip saved what it already posted on the draft; continue after that
+    const draftRow = draftId
+      ? db.prepare('SELECT drip_progress FROM threads_posts WHERE id = ?').get(Number(draftId))
+      : null;
+    const progress = JSON.parse(draftRow?.drip_progress || '[]');
+    if (progress.some((done, i) => done.content !== postsArr[i]?.content)) {
+      return res.status(409).json({
+        error: `The first ${progress.length} post(s) of this draft are already on Threads but were changed or moved here. Undo that to resume, or use "Start Over" in Drafts to publish everything as a new thread.`,
+      });
+    }
+
+    // Claim the job before the first await, or a double click starts two
+    sahabahDripJob.running = true;
+
+    try {
+      postsArr = await Promise.all(
+        postsArr.map(async (p, i) => ({
+          ...p,
+          imageUrl: p.imageUrl && i >= progress.length ? await ensurePublicMediaUrl(p.imageUrl, { uploadsDir }) : p.imageUrl,
+        }))
+      );
+    } catch (stageErr) {
+      sahabahDripJob.running = false;
       return res.status(400).json({
         error:
-          'Meta Threads API requires public HTTPS URLs for attached images (localhost cannot be reached by Meta). Set PUBLIC_BASE_URL in .env using a public domain/Cloudflare Tunnel/ngrok, or test draft image generation without publishing yet.',
+          stageErr?.message ||
+          'Could not stage attached images to a public HTTPS host for Meta Threads.',
       });
     }
 
     const defaultAcc = resolveDefaultThreadsAccount();
     const accessToken = defaultAcc?.api_key || getThreadsToken();
     if (!accessToken) {
+      sahabahDripJob.running = false;
       return res.status(400).json({
         error: 'Default Threads account token / THREADS_API_KEY is not configured yet. Connect your default Threads account first.',
       });
@@ -2406,11 +2465,11 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
       draftId: draftId ? Number(draftId) : null,
       topic: String(topic),
       accountUsername: resolvedUsername.startsWith('.') ? resolvedUsername : `@${resolvedUsername}`,
-      current: 0,
+      current: progress.length,
       total: postsArr.length,
       nextDelaySec: 0,
       nextPublishAt: null,
-      publishedIds: [],
+      publishedIds: progress.map((done) => done.id),
       error: '',
       startedAt: new Date().toISOString(),
       finishedAt: null,
@@ -2418,13 +2477,14 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
 
     // Launch anti-ban background drip loop (15s to 45s random delay between connected replies)
     (async () => {
-      let replyToId = null;
-      let firstPostId = null;
+      let replyToId = progress.at(-1)?.id ?? null;
+      let firstPostId = progress[0]?.id ?? null;
       try {
-        for (let i = 0; i < postsArr.length; i++) {
+        const startIndex = progress.length;
+        for (let i = startIndex; i < postsArr.length; i++) {
           if (sahabahDripJob.cancelRequested) break;
 
-          if (i > 0) {
+          if (i > startIndex) {
             const delayMs = 15_000 + Math.floor(Math.random() * 30_001);
             sahabahDripJob.nextDelaySec = Math.round(delayMs / 1000);
             sahabahDripJob.nextPublishAt = new Date(Date.now() + delayMs).toISOString();
@@ -2476,8 +2536,23 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
           }
           if (!firstPostId) firstPostId = postId;
           replyToId = postId;
+          progress.push({ id: postId, content: postsArr[i].content });
+          if (draftId) {
+            db.prepare('UPDATE threads_posts SET drip_progress = ? WHERE id = ?').run(
+              JSON.stringify(progress),
+              Number(draftId)
+            );
+          }
           sahabahDripJob.current = i + 1;
           sahabahDripJob.publishedIds.push(postId);
+          recordActivityLog({
+            status: 'success',
+            category: 'threads',
+            actor: 'drip-worker',
+            action: `Sahabah Drip Thread ${i + 1}/${postsArr.length} Published`,
+            message: `Posted to ${sahabahDripJob.accountUsername} (ID: ${postId})`,
+            metadata: { topic: String(topic), index: i + 1, total: postsArr.length, postId },
+          });
         }
 
         const now = new Date().toISOString();
@@ -2485,6 +2560,14 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
           sahabahDripJob.running = false;
           sahabahDripJob.status = 'stopped';
           sahabahDripJob.finishedAt = now;
+          recordActivityLog({
+            status: 'success',
+            category: 'threads',
+            actor: 'drip-worker',
+            action: 'Sahabah Story Drip Stopped Safely',
+            message: `Stopped at ${sahabahDripJob.current}/${postsArr.length} threads for "${topic}"`,
+            metadata: { topic: String(topic), current: sahabahDripJob.current, total: postsArr.length },
+          });
           return;
         }
 
@@ -2512,6 +2595,14 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
         sahabahDripJob.running = false;
         sahabahDripJob.status = 'completed';
         sahabahDripJob.finishedAt = now;
+        recordActivityLog({
+          status: 'success',
+          category: 'threads',
+          actor: 'drip-worker',
+          action: 'Sahabah Story Drip Completed',
+          message: `Published all ${postsArr.length} threads for "${topic}" to ${sahabahDripJob.accountUsername}`,
+          metadata: { topic: String(topic), total: postsArr.length, firstPostId },
+        });
       } catch (err) {
         const now = new Date().toISOString();
         db.prepare(
@@ -2531,6 +2622,14 @@ Return ONLY this JSON: {"topics":["topic1","topic2",...]}`;
         sahabahDripJob.status = 'failed';
         sahabahDripJob.error = err?.message || 'Drip publish failed';
         sahabahDripJob.finishedAt = now;
+        recordActivityLog({
+          status: 'error',
+          category: 'threads',
+          actor: 'drip-worker',
+          action: 'Sahabah Story Drip Failed',
+          message: `Failed at ${sahabahDripJob.current}/${postsArr.length} for "${topic}": ${err?.message || 'Drip publish failed'}`,
+          metadata: { topic: String(topic), current: sahabahDripJob.current, total: postsArr.length },
+        });
       }
     })();
 

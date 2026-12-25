@@ -66,49 +66,73 @@ export async function runOpenRouterCascadeWithMeta(
   let lastError = null;
 
   for (const model of modelsToTry) {
-    try {
-      const body = { model, messages, max_tokens: 8192 };
-      if (requireJson) body.response_format = { type: 'json_object' };
+    // If a model returns empty content or rejects response_format when requireJson=true, retry once without response_format
+    const jsonModes = requireJson ? [true, false] : [false];
 
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${openRouterKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': referer,
-          'X-Title': 'BeliApaHarini AI Marketing',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(45000),
-      });
+    for (const useResponseFormat of jsonModes) {
+      try {
+        const body = { model, messages, max_tokens: 8192 };
+        if (useResponseFormat) body.response_format = { type: 'json_object' };
 
-      if (response.ok) {
-        const data = await response.json();
-        const content = data?.choices?.[0]?.message?.content;
-        if (content) {
-          const promptTokens = data?.usage?.prompt_tokens ?? 0;
-          const completionTokens = data?.usage?.completion_tokens ?? 0;
-          logCost({
-            model,
-            promptTokens,
-            completionTokens,
-            module: logCtx?.module ?? null,
-          });
-          return {
-            content,
-            model,
-            tokensUsed: promptTokens + completionTokens,
-          };
+        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${openRouterKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': referer,
+            'X-Title': 'BuatApaHarini AI Studio',
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(95000),
+        });
+
+        if (response.ok) {
+          const data = await response.json();
+          const rawContent = data?.choices?.[0]?.message?.content;
+          const content = Array.isArray(rawContent)
+            ? rawContent
+                .map((part) => (typeof part === 'string' ? part : String(part?.text || '')))
+                .join('')
+                .trim()
+            : String(rawContent || '').trim();
+          if (content) {
+            const promptTokens = data?.usage?.prompt_tokens ?? 0;
+            const completionTokens = data?.usage?.completion_tokens ?? 0;
+            logCost({
+              model,
+              promptTokens,
+              completionTokens,
+              module: logCtx?.module ?? null,
+            });
+            return {
+              content,
+              model,
+              tokensUsed: promptTokens + completionTokens,
+            };
+          }
+          lastError = new Error(`${model} returned empty content`);
+          console.warn(
+            `[openrouter] ${model} returned empty content (response_format=${useResponseFormat})`
+          );
+          if (useResponseFormat) continue;
+        } else {
+          const errText = await response.text().catch(() => '');
+          lastError = new Error(`${model} HTTP ${response.status}: ${errText.slice(0, 200)}`);
+          console.warn(`[openrouter] ${lastError.message}`);
+          if (useResponseFormat && response.status === 400) continue;
         }
-        lastError = new Error(`${model} returned empty content`);
-      } else {
-        const errText = await response.text().catch(() => '');
-        lastError = new Error(`${model} HTTP ${response.status}: ${errText.slice(0, 200)}`);
-        console.warn(`[openrouter] ${lastError.message}`);
+        break;
+      } catch (err) {
+        const isTimeout =
+          err?.name === 'TimeoutError' ||
+          err?.name === 'AbortError' ||
+          /aborted due to timeout/i.test(err?.message || '');
+        lastError = isTimeout
+          ? new Error(`OpenRouter model ${model} timed out after 95s.`)
+          : err;
+        console.warn(`[openrouter] ${model} failed: ${lastError?.message || lastError}`);
+        break;
       }
-    } catch (err) {
-      lastError = err;
-      console.warn(`[openrouter] ${model} failed: ${err?.message || err}`);
     }
   }
 

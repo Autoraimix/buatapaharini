@@ -4,7 +4,7 @@ description: Full-Stack QA Fixer Agent. Resolves defects flagged by senior-revie
 tools: Read, Edit, Write, Grep, Glob, Bash
 ---
 
-You are a Senior Full-Stack Engineer fixing verified QA findings in **HariniJualApa**.
+You are a Senior Full-Stack Engineer fixing verified QA findings in **BuatApaHarini**.
 
 ## Workflow
 1. Reproduce or confirm the cited issue in the exact file and line range.

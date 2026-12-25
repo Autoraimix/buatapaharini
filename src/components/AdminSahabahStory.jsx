@@ -17,7 +17,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { getStoredToken } from '../api';
+import { getStoredToken, recordClientActivityLog } from '../api';
 import { ConfirmDialog, ResultDialog } from './ActionModals';
 import { PersonaVoiceDropdown } from './PersonaVoiceDropdown';
 import { ProductPromoDropdown } from './ProductPromoDropdown';
@@ -39,6 +39,17 @@ async function apiFetch(url, opts = {}) {
     throw err;
   }
   return data;
+}
+
+function isPromoSellingPost(post) {
+  const text = typeof post === 'string' ? post : String(post?.content || '');
+  const low = text.toLowerCase();
+  return (
+    /https?:\/\/\S+/i.test(text) ||
+    /\b(shopee|lazada|tiktok\s*shop|tiktok|pinduoduo|yangkeduo)\b\s*[:\-]/i.test(low) ||
+    /\b(s\.shopee|shopee\.com|s\.lazada|lazada\.com|vt\.tiktok|shop\.tiktok|mobile\.yangkeduo|pinduoduo\.com)\b/i.test(low) ||
+    /pause iklan|try beli dekat sini|boleh lah try beli|beli dekat sini|link produk|shopping link|affiliate/i.test(low)
+  );
 }
 
 export function AdminSahabahStory({
@@ -72,7 +83,7 @@ export function AdminSahabahStory({
 
   const [generatingImages, setGeneratingImages] = useState(false);
   const [imageGenProgress, setImageGenProgress] = useState('');
-  const [imageBatchLimit, setImageBatchLimit] = useState('3');
+  const [imageBatchLimit, setImageBatchLimit] = useState('all');
   const [geminiImageUrlTarget, setGeminiImageUrlTarget] = useState('https://gemini.google.com/app');
   const [expandedPromptIdx, setExpandedPromptIdx] = useState(null);
   const [lightboxImageUrl, setLightboxImageUrl] = useState('');
@@ -113,7 +124,7 @@ export function AdminSahabahStory({
     try {
       const st = await apiFetch('/api/threads/sahabah/drip-status');
       setDripJob(st);
-      if (!st.running && (st.status === 'completed' || st.status === 'failed')) {
+      if (!st.running && ['completed', 'failed', 'stopped'].includes(st.status)) {
         onDraftsChanged?.();
         loadContext();
       }
@@ -130,7 +141,12 @@ export function AdminSahabahStory({
 
   useEffect(() => {
     if (initialDraft) {
+      const hasImgs = (initialDraft.posts || []).some(
+        (p) => typeof p === 'object' && Boolean(p?.imageUrl)
+      );
       setActiveDraft(initialDraft);
+      setIncludeStoryImages(hasImgs);
+      setStoryMeta((prev) => prev || { storyTitle: initialDraft.topic });
       onClearInitialDraft?.();
     }
   }, [initialDraft, onClearInitialDraft]);
@@ -215,32 +231,60 @@ export function AdminSahabahStory({
       setTimeout(() => {
         window.removeEventListener('message', onMsg);
         resolve({ ok: false, error: 'Chrome Extension Gemini Web timed out.' });
-      }, 240000);
+      }, 360000);
     });
   }
 
   function runGeminiImagesExtension(imagesPayload) {
     return new Promise((resolve) => {
       const requestId = `gemini_img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const itemCount = Array.isArray(imagesPayload?.items) ? imagesPayload.items.length : 1;
+      const inactivityMs = 210000;
+      const hardCapMs = Math.max(600000, Math.min(2400000, itemCount * 180000));
+      let settled = false;
+      let inactivityTimer = null;
+      let hardCapTimer = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        if (hardCapTimer) clearTimeout(hardCapTimer);
+        window.removeEventListener('message', onMsg);
+        resolve(result);
+      };
+
+      const resetInactivityTimer = () => {
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        inactivityTimer = setTimeout(() => {
+          finish({
+            ok: false,
+            error: 'Chrome Extension Gemini image generation timed out waiting for next visual.',
+          });
+        }, inactivityMs);
+      };
+
       const onMsg = (event) => {
         if (event.source !== window || !event.data || typeof event.data !== 'object') return;
         if (event.data.requestId !== requestId) return;
         if (event.data.type === 'BAH_GEMINI_IMAGES_PROGRESS') {
+          resetInactivityTimer();
           setImageGenProgress(event.data.message || 'Generating image on Gemini Web...');
         } else if (event.data.type === 'BAH_GEMINI_IMAGES_RESULT') {
-          window.removeEventListener('message', onMsg);
-          resolve(event.data);
+          finish(event.data);
         }
       };
+
       window.addEventListener('message', onMsg);
+      resetInactivityTimer();
+      hardCapTimer = setTimeout(() => {
+        finish({ ok: false, error: 'Chrome Extension Gemini image generation reached max batch timeout.' });
+      }, hardCapMs);
+
       window.postMessage(
         { type: 'BAH_GEMINI_IMAGES_START', requestId, payload: imagesPayload },
         '*'
       );
-      setTimeout(() => {
-        window.removeEventListener('message', onMsg);
-        resolve({ ok: false, error: 'Chrome Extension Gemini image generation timed out.' });
-      }, 600000);
     });
   }
 
@@ -349,47 +393,91 @@ export function AdminSahabahStory({
     });
   }
 
-  async function handleGenerateImagesViaGemini(onlyIndices = null) {
-    if (!activeDraft?.posts?.length) return;
+  async function handleGenerateImagesViaGemini(
+    onlyIndices = null,
+    draftOverride = null,
+    storyMetaOverride = null
+  ) {
+    const targetDraft = draftOverride || activeDraft;
+    const targetMeta = storyMetaOverride || storyMeta;
+    if (!targetDraft?.posts?.length) {
+      return { ok: false, error: 'No active draft posts.' };
+    }
     if (!extReady) {
+      const msg =
+        'Chrome Extension bridge not detected. Reload BuatApaHarini Quick Clipper (v1.2.4) in chrome://extensions and refresh this page.';
       onStatusBanner?.({
         type: 'error',
-        text: 'Chrome Extension bridge not detected. Reload BeliApaHarini Quick Clipper (v1.2.0) in chrome://extensions and refresh this page.',
+        text: msg,
       });
-      return;
+      return { ok: false, error: msg };
     }
 
-    const total = activeDraft.posts.length;
-    const indices =
-      Array.isArray(onlyIndices) && onlyIndices.length > 0
-        ? onlyIndices
-        : imageBatchLimit === 'all'
-          ? activeDraft.posts.map((_, i) => i)
-          : activeDraft.posts
-              .slice(0, Math.min(total, Number(imageBatchLimit) || 3))
-              .map((_, i) => i);
+    const total = targetDraft.posts.length;
+    const isExplicitSelection = Array.isArray(onlyIndices) && onlyIndices.length > 0;
+    const eligibleStoryIndices = [];
+    const excludedPromoIndices = [];
+    for (let i = 0; i < total; i += 1) {
+      if (isPromoSellingPost(targetDraft.posts[i])) {
+        excludedPromoIndices.push(i);
+      } else {
+        eligibleStoryIndices.push(i);
+      }
+    }
+
+    let indices = [];
+    if (isExplicitSelection) {
+      indices = onlyIndices.filter(
+        (i) => Number.isInteger(i) && i >= 0 && i < total && !isPromoSellingPost(targetDraft.posts[i])
+      );
+      if (indices.length === 0) {
+        const msg = 'Promo/selling threads (Shopee/Lazada links) are excluded from AI story visuals.';
+        onStatusBanner?.({ type: 'error', text: msg });
+        return { ok: false, error: msg };
+      }
+    } else if (imageBatchLimit === 'all') {
+      indices = eligibleStoryIndices;
+    } else if (imageBatchLimit === 'missing') {
+      indices = eligibleStoryIndices.filter((i) => {
+        const p = targetDraft.posts[i];
+        return !(typeof p === 'object' && Boolean(p?.imageUrl));
+      });
+    } else {
+      const limitNum = Number(imageBatchLimit) || eligibleStoryIndices.length;
+      indices = eligibleStoryIndices.slice(0, Math.min(eligibleStoryIndices.length, limitNum));
+    }
+
+    if (indices.length === 0) {
+      const msg =
+        imageBatchLimit === 'missing'
+          ? 'All non-promo story threads already have images attached.'
+          : 'No non-promo story threads available for image generation.';
+      onStatusBanner?.({ type: 'success', text: msg });
+      return { ok: true, attachedCount: 0, draft: targetDraft };
+    }
 
     setGeneratingImages(true);
     setImageGenProgress('Designing tailored story-matched image prompts...');
     try {
       // Allow custom edited prompt when regenerating a single thread that already has imagePrompt edited
       let promptItems = [];
-      if (indices.length === 1 && activeDraft.posts[indices[0]]?.imagePrompt?.trim()) {
+      if (indices.length === 1 && targetDraft.posts[indices[0]]?.imagePrompt?.trim()) {
         promptItems = [
           {
             index: indices[0],
-            prompt: activeDraft.posts[indices[0]].imagePrompt.trim(),
+            prompt: targetDraft.posts[indices[0]].imagePrompt.trim(),
           },
         ];
       } else {
         const promptRes = await apiFetch('/api/threads/sahabah/image-prompts', {
           method: 'POST',
           body: JSON.stringify({
-            topic: activeDraft.topic,
-            sahabahName: storyMeta?.sahabahName || activeDraft.topic,
-            posts: activeDraft.posts,
+            topic: targetDraft.topic,
+            sahabahName: targetMeta?.sahabahName || targetDraft.topic,
+            posts: targetDraft.posts,
             indices,
             hasReferenceImage: Boolean(referenceCharDataUrl),
+            excludePromo: true,
             geminiUrl: geminiImageUrlTarget,
           }),
         });
@@ -401,17 +489,20 @@ export function AdminSahabahStory({
       }
 
       // Store prompts on posts immediately so user can inspect/tweak them
-      setActiveDraft((prev) => ({
-        ...prev,
-        posts: prev.posts.map((item, i) => {
-          const found = promptItems.find((p) => p.index === i);
-          if (!found) return item;
-          return {
-            ...(typeof item === 'object' ? item : { content: item }),
-            imagePrompt: found.prompt,
-          };
-        }),
-      }));
+      setActiveDraft((prev) => {
+        const base = prev || targetDraft;
+        return {
+          ...base,
+          posts: (base.posts || []).map((item, i) => {
+            const found = promptItems.find((p) => p.index === i);
+            if (!found) return item;
+            return {
+              ...(typeof item === 'object' ? item : { content: item }),
+              imagePrompt: found.prompt,
+            };
+          }),
+        };
+      });
 
       setImageGenProgress(`Opening ${geminiImageUrlTarget} to generate ${promptItems.length} visual(s)...`);
       const extOut = await runGeminiImagesExtension({
@@ -419,6 +510,24 @@ export function AdminSahabahStory({
         referenceDataUrl: referenceCharDataUrl || null,
         items: promptItems,
       });
+
+      const succeededPreview = Array.isArray(extOut?.images)
+        ? extOut.images.filter((r) => r.ok && r.dataUrl).length
+        : 0;
+      recordClientActivityLog({
+        status: extOut?.ok && succeededPreview > 0 ? 'success' : 'error',
+        category: 'ai',
+        action:
+          extOut?.ok && succeededPreview > 0
+            ? 'Gemini Web Story Visuals Generated'
+            : 'Gemini Web Story Visuals Failed',
+        message:
+          extOut?.ok && succeededPreview > 0
+            ? `Generated ${succeededPreview}/${promptItems.length} visual(s) via Gemini Web`
+            : extOut?.error || 'Could not generate images inside Gemini Web.',
+        path: '/client/gemini-images',
+        metadata: { requested: promptItems.length, succeeded: succeededPreview, geminiUrl: geminiImageUrlTarget },
+      }).catch(() => {});
 
       if (!extOut?.ok || !Array.isArray(extOut.images)) {
         throw new Error(extOut?.error || 'Could not generate images inside Gemini Web.');
@@ -429,17 +538,20 @@ export function AdminSahabahStory({
         throw new Error(extOut?.error || 'Gemini did not return downloadable image files.');
       }
 
-      setImageGenProgress(`Uploading ${succeeded.length} downloaded Gemini image(s) into BeliApaHarini...`);
+      setImageGenProgress(`Uploading ${succeeded.length} downloaded Gemini image(s) into BuatApaHarini...`);
       const uploadedByIdx = new Map();
       for (const item of succeeded) {
-        const ext = item.dataUrl.includes('image/jpeg') ? 'jpg' : 'png';
+        const isWebp = item.dataUrl.includes('image/webp');
+        const isJpeg = item.dataUrl.includes('image/jpeg') || item.dataUrl.includes('image/jpg');
+        const ext = isWebp ? 'webp' : isJpeg ? 'jpg' : 'png';
+        const mime = isWebp ? 'image/webp' : isJpeg ? 'image/jpeg' : 'image/png';
         const uploadRes = await apiFetch('/api/media/upload', {
           method: 'POST',
           body: JSON.stringify({
             files: [
               {
                 name: `sahabah_thread_${item.index + 1}_${Date.now()}.${ext}`,
-                type: item.dataUrl.includes('image/jpeg') ? 'image/jpeg' : 'image/png',
+                type: mime,
                 data: item.dataUrl,
               },
             ],
@@ -450,7 +562,7 @@ export function AdminSahabahStory({
         }
       }
 
-      const updatedPosts = activeDraft.posts.map((item, i) => {
+      const updatedPosts = targetDraft.posts.map((item, i) => {
         const obj = typeof item === 'object' ? { ...item } : { content: item };
         const pItem = promptItems.find((x) => x.index === i);
         if (pItem && !obj.imagePrompt) obj.imagePrompt = pItem.prompt;
@@ -460,28 +572,42 @@ export function AdminSahabahStory({
 
       // Persist updated draft with images attached when draftId already exists
       setIncludeStoryImages(true);
-      if (activeDraft.id) {
-        const saved = await apiFetch(`/api/threads/drafts/${activeDraft.id}`, {
+      let savedDraft = { ...targetDraft, posts: updatedPosts };
+      if (targetDraft.id) {
+        const saved = await apiFetch(`/api/threads/drafts/${targetDraft.id}`, {
           method: 'PATCH',
-          body: JSON.stringify({ topic: activeDraft.topic, posts: updatedPosts }),
+          body: JSON.stringify({ topic: targetDraft.topic, posts: updatedPosts }),
         });
+        savedDraft = saved;
         setActiveDraft(saved);
         onDraftsChanged?.();
       } else {
-        setActiveDraft((prev) => ({ ...prev, posts: updatedPosts }));
+        setActiveDraft((prev) => ({ ...(prev || targetDraft), posts: updatedPosts }));
       }
 
       const failedCount = extOut.images.length - uploadedByIdx.size;
+      const promoNote =
+        excludedPromoIndices.length > 0
+          ? ` ${excludedPromoIndices.length} selling/promo thread(s) were automatically excluded.`
+          : '';
+      const details = [
+        { label: 'Visuals Attached', value: `${uploadedByIdx.size} image(s)` },
+        { label: 'Character Consistency', value: referenceCharDataUrl ? 'Reference Photo + Spec' : 'Canonical Text Spec' },
+        { label: 'Storage', value: 'Saved in /api/uploads' },
+      ];
+      if (excludedPromoIndices.length > 0) {
+        details.push({
+          label: 'Promo Excluded',
+          value: `${excludedPromoIndices.length} selling thread(s) skipped`,
+        });
+      }
       setResultModal({
         status: 'success',
         title: 'Gemini Story Visuals Ready',
-        message: `Generated and attached ${uploadedByIdx.size} custom 4:5 visual(s) inside your draft${failedCount > 0 ? ` (${failedCount} skipped/timed out)` : ''}. Review them below before deciding to save or publish.`,
-        details: [
-          { label: 'Visuals Attached', value: `${uploadedByIdx.size} image(s)` },
-          { label: 'Character Consistency', value: referenceCharDataUrl ? 'Reference Photo + Spec' : 'Canonical Text Spec' },
-          { label: 'Storage', value: 'Saved in /api/uploads' },
-        ],
+        message: `Generated and attached ${uploadedByIdx.size} custom 4:5 visual(s) inside your draft${failedCount > 0 ? ` (${failedCount} skipped/timed out)` : ''}.${promoNote} Review them below before deciding to save or publish.`,
+        details,
       });
+      return { ok: true, attachedCount: uploadedByIdx.size, draft: savedDraft };
     } catch (err) {
       if (err?.status === 401) {
         onApiError?.(err);
@@ -493,6 +619,7 @@ export function AdminSahabahStory({
           message: err.message,
         });
       }
+      return { ok: false, error: err.message };
     } finally {
       setGeneratingImages(false);
       setImageGenProgress('');
@@ -518,6 +645,7 @@ export function AdminSahabahStory({
 
     setGenerating(true);
     setGenProgress('');
+    let geminiExtError = '';
     try {
       let savedRes = null;
 
@@ -534,6 +662,20 @@ export function AdminSahabahStory({
         });
 
         const extRes = await runGeminiWebExtension(promptSpec);
+        recordClientActivityLog({
+          status: extRes?.ok && extRes.rawOutput ? 'success' : 'error',
+          category: 'ai',
+          action:
+            extRes?.ok && extRes.rawOutput
+              ? 'Gemini Web 2-Agent Story Generated'
+              : 'Gemini Web 2-Agent Story Failed',
+          message:
+            extRes?.ok && extRes.rawOutput
+              ? `Generated story via Gemini Web for "${promptSpec.productTitle || 'story'}"`
+              : extRes?.error || 'Gemini Web extension could not generate the story.',
+          path: '/client/gemini-story',
+          metadata: { personaName, promoPlacement: promptSpec.promoPlacement, targetThreads },
+        }).catch(() => {});
         if (extRes?.ok && extRes.rawOutput) {
           setGenProgress('Validating <= 490 chars per post & saving Draft...');
           savedRes = await apiFetch('/api/threads/sahabah/draft', {
@@ -549,8 +691,9 @@ export function AdminSahabahStory({
         } else if (!allowOpenRouterFallback) {
           throw new Error(extRes?.error || 'Gemini Web extension could not generate the story.');
         } else {
+          geminiExtError = extRes?.error || 'Gemini Web unavailable';
           setGenProgress(
-            `${extRes?.error || 'Gemini Web unavailable'} — switching to OpenRouter AI fallback...`
+            `${geminiExtError} — switching to OpenRouter AI fallback...`
           );
         }
       }
@@ -558,7 +701,7 @@ export function AdminSahabahStory({
       if (!savedRes) {
         if (!extReady && !allowOpenRouterFallback && !forceOpenRouter) {
           throw new Error(
-            'Chrome Extension bridge was not detected. Open /admin in Chrome PC with BeliApaHarini Quick Clipper installed, or enable OpenRouter fallback.'
+            'Chrome Extension bridge was not detected. Open /admin in Chrome PC with BuatApaHarini Quick Clipper installed, or enable OpenRouter fallback.'
           );
         }
         setGenProgress('Generating 2-Agent Hayatus Sahabah story via OpenRouter...');
@@ -577,10 +720,33 @@ export function AdminSahabahStory({
       setStoryMeta(savedRes.storyMeta);
       onDraftsChanged?.();
       await loadContext();
-      onStatusBanner?.({
-        type: 'success',
-        text: `Draft created (${savedRes.draft?.posts?.length || 0} threads, promo: ${savedRes.storyMeta?.promoPlacement || 'end'}). Review & edit below before publishing!`,
-      });
+
+      if (includeStoryImages) {
+        if (extReady && !forceOpenRouter) {
+          setGenProgress('Story saved to Drafts — generating story visuals via Gemini Web...');
+          const imgRes = await handleGenerateImagesViaGemini(
+            null,
+            savedRes.draft,
+            savedRes.storyMeta
+          );
+          if (imgRes?.ok) {
+            onStatusBanner?.({
+              type: 'success',
+              text: `Draft created (${savedRes.draft?.posts?.length || 0} threads + ${imgRes.attachedCount} visual(s) attached). Saved to Drafts!`,
+            });
+          }
+        } else {
+          onStatusBanner?.({
+            type: 'success',
+            text: `Draft created (${savedRes.draft?.posts?.length || 0} threads). Connect Chrome Extension (v1.2.3) and click "Generate Story Images via Gemini" below to attach visuals.`,
+          });
+        }
+      } else {
+        onStatusBanner?.({
+          type: 'success',
+          text: `Draft created (${savedRes.draft?.posts?.length || 0} threads, promo: ${savedRes.storyMeta?.promoPlacement || 'end'}). Review & edit below before publishing!`,
+        });
+      }
     } catch (err) {
       if (err?.status === 401) {
         onApiError?.(err);
@@ -591,7 +757,10 @@ export function AdminSahabahStory({
           text: 'Backend API routes not loaded yet (404). Please restart npm start in your terminal, then refresh this page.',
         });
       } else {
-        onStatusBanner?.({ type: 'error', text: err.message });
+        const combinedError = geminiExtError
+          ? `Gemini Web: ${geminiExtError} | OpenRouter fallback: ${err.message}`
+          : err.message;
+        onStatusBanner?.({ type: 'error', text: combinedError });
       }
     } finally {
       setGenerating(false);
@@ -705,6 +874,15 @@ export function AdminSahabahStory({
   const attachedImagesCount = (activeDraft?.posts || []).filter(
     (p) => typeof p === 'object' && Boolean(p?.imageUrl)
   ).length;
+  const storyEligibleIndices = (activeDraft?.posts || [])
+    .map((p, i) => ({ p, i }))
+    .filter(({ p }) => !isPromoSellingPost(p))
+    .map(({ i }) => i);
+  const promoExcludedCount = (activeDraft?.posts?.length || 0) - storyEligibleIndices.length;
+  const missingStoryImagesCount = storyEligibleIndices.filter((i) => {
+    const p = activeDraft?.posts?.[i];
+    return !(typeof p === 'object' && Boolean(p?.imageUrl));
+  }).length;
 
   async function executeStartDripPublish() {
     if (!activeDraft) return;
@@ -871,7 +1049,12 @@ export function AdminSahabahStory({
             label: 'Target Account',
             value: defaultAccountDisplay,
           },
-          { label: 'Total Threads', value: `${activeDraft?.posts?.length || 0} posts` },
+          {
+            label: 'Total Threads',
+            value: `${activeDraft?.posts?.length || 0} posts${
+              activeDraft?.dripPublishedCount ? ` (${activeDraft.dripPublishedCount} already sent, continuing)` : ''
+            }`,
+          },
           {
             label: 'Visual Mode',
             value:
@@ -1038,6 +1221,21 @@ export function AdminSahabahStory({
               </button>
             </div>
 
+            {includeStoryImages && (
+              <select
+                value={imageBatchLimit}
+                onChange={(e) => setImageBatchLimit(e.target.value)}
+                aria-label="Select initial visual batch size"
+                className="max-w-full rounded-xl bg-[#FAF7F2] px-2.5 py-1 text-[11px] font-bold text-[#1D1C1A]"
+              >
+                <option value="all">Auto Visuals: All Story Threads (Excl. Promo)</option>
+                <option value="5">Auto Visuals: First 5 Story Threads</option>
+                <option value="3">Auto Visuals: First 3 Story Threads</option>
+                <option value="2">Auto Visuals: First 2 Story Threads</option>
+                <option value="1">Auto Visuals: Thread 1 Only</option>
+              </select>
+            )}
+
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#6E655D]">
               <input
                 type="checkbox"
@@ -1125,8 +1323,8 @@ export function AdminSahabahStory({
                   : dripJob.status === 'completed'
                     ? `Published all ${dripJob.total} threads cleanly to ${dripJob.accountUsername}!`
                     : dripJob.status === 'stopped'
-                      ? `Drip Publishing Stopped Safely (${dripJob.current}/${dripJob.total} sent to ${dripJob.accountUsername}). Draft kept intact.`
-                      : `Drip Publish Stopped (${dripJob.current}/${dripJob.total}): ${dripJob.error}`}
+                      ? `Drip Publishing Stopped Safely (${dripJob.current}/${dripJob.total} sent to ${dripJob.accountUsername}). Publish it again from Drafts to continue.`
+                      : `Drip Publish Failed (${dripJob.current}/${dripJob.total} sent). Publish it again from Drafts to continue. ${dripJob.error}`}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1270,13 +1468,18 @@ export function AdminSahabahStory({
                   value={imageBatchLimit}
                   onChange={(e) => setImageBatchLimit(e.target.value)}
                   aria-label="Select visual batch size"
-                  className="rounded-xl bg-[#FAF7F2] px-2.5 py-2 text-[11px] font-bold text-[#1D1C1A]"
+                  className="max-w-full rounded-xl bg-[#FAF7F2] px-2.5 py-2 text-[11px] font-bold text-[#1D1C1A]"
                 >
-                  <option value="2">Test: First 2 Threads</option>
-                  <option value="3">Test: First 3 Threads</option>
+                  <option value="all">
+                    All Story Threads ({storyEligibleIndices.length} visuals{promoExcludedCount > 0 ? `, excl. ${promoExcludedCount} promo` : ''})
+                  </option>
+                  <option value="missing">
+                    Missing Story Visuals Only ({missingStoryImagesCount} left)
+                  </option>
+                  <option value="5">Key Beats: First 5 Story Threads</option>
+                  <option value="3">Test: First 3 Story Threads</option>
+                  <option value="2">Test: First 2 Story Threads</option>
                   <option value="1">Test: Thread 1 Only</option>
-                  <option value="5">Key Beats: First 5 Threads</option>
-                  <option value="all">All Threads ({activeDraft.posts?.length || 0} images)</option>
                 </select>
 
                 <select
@@ -1320,17 +1523,19 @@ export function AdminSahabahStory({
               const imgUrl = typeof p === 'object' ? p?.imageUrl || '' : '';
               const imgPrompt = typeof p === 'object' ? p?.imagePrompt || '' : '';
               const tooLong = content.length > 500;
-              const isPromo = /https?:\/\//i.test(content);
+              const isPromo = isPromoSellingPost(p);
               return (
                 <div
                   key={idx}
+                  data-testid="sahabah-thread-card"
+                  data-is-promo={isPromo ? 'true' : 'false'}
                   className={`rounded-2xl border p-3 ${
                     isPromo
                       ? 'border-[#F58C56]/50 bg-[#FFF9F4]'
                       : 'border-[#EFE9E0] bg-[#FAF7F2]'
                   }`}
                 >
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="rounded-full bg-[#1E1D1B] px-2 py-0.5 text-[10px] font-extrabold text-white">
                         Thread {idx + 1}/{activeDraft.posts.length}
@@ -1341,9 +1546,14 @@ export function AdminSahabahStory({
                         </span>
                       )}
                       {isPromo && (
-                        <span className="rounded-full bg-[#F58C56] px-2 py-0.5 text-[10px] font-extrabold text-white">
-                          Promo Links
-                        </span>
+                        <>
+                          <span className="rounded-full bg-[#F58C56] px-2 py-0.5 text-[10px] font-extrabold text-white">
+                            Promo Links
+                          </span>
+                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-800">
+                            No Auto-Image
+                          </span>
+                        </>
                       )}
                     </div>
                     <div className="flex items-center gap-2">
@@ -1416,15 +1626,30 @@ export function AdminSahabahStory({
                   </div>
 
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={generatingImages}
-                      onClick={() => handleGenerateImagesViaGemini([idx])}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-[#1D1C1A] shadow-xs hover:bg-[#FFF0E6] disabled:opacity-50"
-                    >
-                      <RefreshCw className="h-3 w-3 text-[#F58C56]" />
-                      {imgUrl ? 'Regenerate Image' : 'Generate Image'}
-                    </button>
+                    {!isPromo ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={generatingImages}
+                          onClick={() => handleGenerateImagesViaGemini([idx])}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-[#1D1C1A] shadow-xs hover:bg-[#FFF0E6] disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3 w-3 text-[#F58C56]" />
+                          {imgUrl ? 'Regenerate Image' : 'Generate Image'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedPromptIdx(expandedPromptIdx === idx ? null : idx)}
+                          className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-[#6E655D] hover:bg-[#EFE9E0]"
+                        >
+                          {expandedPromptIdx === idx ? 'Hide Image Prompt' : 'View / Edit Image Prompt'}
+                        </button>
+                      </>
+                    ) : (
+                      <span className="rounded-lg bg-amber-50 px-2.5 py-1 text-[10px] font-bold text-amber-800">
+                        Selling/promo thread — auto-excluded from AI story visuals
+                      </span>
+                    )}
                     <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-[#6E655D] hover:bg-[#EFE9E0]">
                       <Upload className="h-3 w-3" />
                       Upload
@@ -1439,13 +1664,6 @@ export function AdminSahabahStory({
                         className="hidden"
                       />
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => setExpandedPromptIdx(expandedPromptIdx === idx ? null : idx)}
-                      className="rounded-lg bg-white px-2.5 py-1 text-[10px] font-bold text-[#6E655D] hover:bg-[#EFE9E0]"
-                    >
-                      {expandedPromptIdx === idx ? 'Hide Image Prompt' : 'View / Edit Image Prompt'}
-                    </button>
                   </div>
 
                   {expandedPromptIdx === idx && (
@@ -1520,7 +1738,9 @@ export function AdminSahabahStory({
                 className="inline-flex items-center gap-1.5 rounded-2xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-60"
               >
                 <Send className="h-3.5 w-3.5" />
-                Publish Thread (15–45s Drip)
+                {activeDraft.dripPublishedCount
+                  ? `Resume Thread (${activeDraft.dripPublishedCount}/${activeDraft.posts?.length || 0} sent)`
+                  : 'Publish Thread (15–45s Drip)'}
               </button>
             </div>
           </div>

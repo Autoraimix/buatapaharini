@@ -105,6 +105,8 @@ export function ProductModal({
   }
 
   async function handlePlatformClick(platform, url) {
+    // Open before awaiting: mobile Safari blocks pop-ups that are not opened directly by the tap
+    window.open(url, '_blank', 'noopener,noreferrer');
     try {
       const res = await trackPlatformClick(product.id, platform);
       if (res.product) {
@@ -114,7 +116,6 @@ export function ProductModal({
     } catch {
       // Non-blocking analytics
     }
-    window.open(url, '_blank', 'noopener,noreferrer');
   }
 
   const activePlatforms = getActivePlatforms(product);

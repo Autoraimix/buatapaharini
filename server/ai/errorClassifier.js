@@ -7,11 +7,25 @@ export function classifyError(errorText) {
   const t = String(errorText || '').toLowerCase();
   const metaCode = extractMetaCode(errorText);
 
+  // Meta labels almost every error "OAuthException", so the numeric code decides first
+  if (
+    [4, 17, 32].includes(metaCode) ||
+    t.includes('rate limit') ||
+    t.includes('too many requests')
+  ) {
+    return {
+      type: 'rate_limited',
+      severity: 'warning',
+      code: metaCode ? String(metaCode) : '429',
+      knownFix: 'Wait 15 minutes before retrying — Threads API rate limit reached',
+    };
+  }
+
   if (
     metaCode === 190 ||
     t.includes('session has expired') ||
     t.includes('invalid oauth access token') ||
-    t.includes('oauthexception') ||
+    (metaCode === null && t.includes('oauthexception')) ||
     t.includes('access token')
   ) {
     return {
@@ -19,21 +33,6 @@ export function classifyError(errorText) {
       severity: 'critical',
       code: metaCode ? String(metaCode) : '190',
       knownFix: 'Refresh the Threads access token using th_refresh_token grant and retry',
-    };
-  }
-
-  if (
-    t.includes('rate limit') ||
-    t.includes('too many requests') ||
-    t.includes('"code":4') ||
-    t.includes('"code":17') ||
-    t.includes('"code":32')
-  ) {
-    return {
-      type: 'rate_limited',
-      severity: 'warning',
-      code: metaCode ? String(metaCode) : '429',
-      knownFix: 'Wait 15 minutes before retrying — Threads API rate limit reached',
     };
   }
 

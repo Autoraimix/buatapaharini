@@ -595,8 +595,8 @@ Contoh pembuka gaya sebenar:
 "Assalamualaikum geng, harini aku macam nak bercerita sikit, tentang kisah sahabat sahabat nabi yang jarang kita dengar, nanti dekat akhir threads ni aku letak references untuk korang refer jugak."
 
 Ciri Penulisan Wajib:
-- Bercerita macam lepak kedai kopi dengan kawan baik, ada rasa ingin tahu, suspen, dan emosi tulen ("honestly...", "plot twist dia...", "bayangkan situasi tu...", "gila respect...", "bukan kaleng-kaleng").
-- ELAK ayat skema atau kaku seperti "Marilah kita bersama-sama menghayati", "Sesungguhnya beliau merupakan insan terpilih", atau bahasa Indonesia ("kalian", "banget", "cek", "fisik").
+- Bercerita macam lepak kedai kopi dengan kawan baik, ada rasa ingin tahu, suspen, dan emosi tulen ("honestly...", "plot twist dia...", "bayangkan situasi tu...", "gila respect...", "memang luar biasa...").
+- ELAK ayat skema atau kaku seperti "Marilah kita bersama-sama menghayati", "Sesungguhnya beliau merupakan insan terpilih", frasa klise "bukan kaleng-kaleng" / "kaleng kaleng", atau bahasa Indonesia ("kalian", "banget", "cek", "fisik").
 - Setiap bahagian dalam thread mengalir secara semula jadi ke bahagian seterusnya supaya pembaca rasa nak klik/baca sampai habis.
 - Jika iklan diselit di pertengahan cerita, guna gaya jujur macam: "Pause iklan kejap geng — sebelum aku sambung part paling epik kisah ni, siapa tengah cari [produk]..." dan sambung bahagian seterusnya dengan "Okay back to the story...".`;
 

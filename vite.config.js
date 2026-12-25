@@ -11,8 +11,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg', 'apple-touch-icon.svg', 'icons/*.svg'],
       manifest: {
-        name: 'BeliApaHarini — Smart Price Comparison',
-        short_name: 'BeliApaHarini',
+        name: 'BuatApaHarini — Creator Studio & Smart Price Finder',
+        short_name: 'BuatApaHarini',
         description:
           'Smart price comparison across online stores with live price checks, top purchase & reliability rankings.',
         theme_color: '#F7F3EE',
@@ -41,10 +41,15 @@ export default defineConfig({
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,svg,png,jpg,jpeg,webp,woff2}'],
-        navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+        // Vite copies public/uploads into dist; precaching it makes every visitor download all photos
+        // The admin chunk is not for shoppers either
+        globIgnores: ['uploads/**', 'assets/AdminDashboard-*'],
+        // /admin always loads a fresh index.html, so it never asks for an admin chunk from an old build
+        navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/admin/],
         runtimeCaching: [
           {
-            urlPattern: /^\/api\/products.*/i,
+            // A RegExp would be tested against the full URL (https://host/api/...), not the path
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/products'),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'products-api-cache',

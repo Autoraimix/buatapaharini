@@ -104,14 +104,14 @@ ${personaGuide}
 TASK: Using the verified Hayatus Sahabah facts and references from Agent 1 above, write a connected Meta Threads series of ${count} posts (STRICTLY between 10 and 20 posts total, TEXT ONLY — no image placeholders).
 
 STYLE & RULES (CRITICAL):
-1. Default tone rules: Natural Malaysian daily storytelling mixing casual Bahasa Melayu + natural English words ("aku", "korang", "geng", "honestly", "plot twist", "bayangkan"). NO stiff/skema textbook Malay, NO Indonesian words ("kalian", "fisik", "cek"), NO preachy lecture tone.
+1. Default tone rules: Natural Malaysian daily storytelling mixing casual Bahasa Melayu + natural English words ("aku", "korang", "geng", "honestly", "plot twist", "bayangkan"). NO stiff/skema textbook Malay, NO Indonesian words ("kalian", "fisik", "cek"), NO preachy lecture tone, and NEVER use the cliché phrase "bukan kaleng-kaleng" or "kaleng kaleng".
 2. Thread #1 MUST grab attention immediately like the user's real voice (e.g. starting warmly like "Assalamualaikum geng, harini aku macam nak bercerita sikit, tentang kisah sahabat nabi yang jarang kita dengar..." or a curiosity hook).
 3. EVERY SINGLE post MUST be <= 460 characters so it never hits Threads' 500-character limit. Break long paragraphs into clean suspenseful beats across threads.
 4. Do NOT add hashtags unless genuinely needed (zero spam hashtags).
 5. ${promoInstruction}
 6. Put the verified References (kitab/hadis sahih from Agent 1) cleanly in the final Reference thread at the end.
 
-OUTPUT FORMAT — Return ONLY valid JSON (no markdown commentary outside JSON if possible):
+OUTPUT FORMAT — Return ONLY valid JSON (no markdown commentary outside JSON if possible). Inside JSON string values, use single quotes ('...') for dialogue or escape double quotes as \" so the JSON stays strictly valid:
 {
   "sahabahName": "Exact Name of Sahabah",
   "storyTitle": "Short descriptive title of story",
@@ -165,58 +165,379 @@ function splitLongText(text, maxLen = MAX_POST_CHARS) {
   return chunks.filter(Boolean);
 }
 
+function extractPostsFromParsedObject(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.posts)
+      ? parsed.posts
+      : Array.isArray(parsed.threads)
+        ? parsed.threads
+        : Array.isArray(parsed.thread)
+          ? parsed.thread
+          : Array.isArray(parsed.items)
+            ? parsed.items
+            : Array.isArray(parsed.parts)
+              ? parsed.parts
+              : null;
+
+  if (!rawList || rawList.length === 0) return null;
+
+  const posts = rawList
+    .map((p) => {
+      if (typeof p === 'string') return p;
+      if (p && typeof p === 'object') {
+        return String(
+          p.content ?? p.text ?? p.post ?? p.thread ?? p.body ?? p.message ?? ''
+        );
+      }
+      return '';
+    })
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  if (posts.length === 0) return null;
+
+  const refVal = parsed.referencesText ?? parsed.references_text ?? parsed.references ?? '';
+  const referencesText = Array.isArray(refVal)
+    ? refVal.map((r) => String(r || '').trim()).filter(Boolean).join('\n')
+    : String(refVal || '').trim();
+
+  return {
+    sahabahName: String(
+      parsed.sahabahName ?? parsed.sahabah_name ?? parsed.sahabah ?? ''
+    ).trim(),
+    storyTitle: String(
+      parsed.storyTitle ?? parsed.story_title ?? parsed.title ?? ''
+    ).trim(),
+    referencesText,
+    posts,
+  };
+}
+
+function isValidJsonNextToken(str, startIdx) {
+  let idx = startIdx;
+  while (idx < str.length && /\s/.test(str[idx])) idx++;
+  if (idx >= str.length) return true;
+  const ch = str[idx];
+  if (ch === '"' || ch === '{' || ch === '[' || ch === '}' || ch === ']') return true;
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return true;
+  const rest = str.slice(idx);
+  return /^(?:true|false|null)(?:[\s,}\]]|$)/.test(rest);
+}
+
+function repairJsonString(input) {
+  let text = String(input || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+
+  // Only convert curly quotes if curly quotes are being used as JSON structural keys
+  if (/[“”](?:posts|threads|content|sahabahName|storyTitle)[“”]\s*:/.test(text)) {
+    text = text.replace(/[“”]/g, '"');
+  }
+
+  // Strip trailing commas before closing } or ]
+  text = text.replace(/,(\s*[}\]])/g, '$1');
+
+  // Escape literal newlines/tabs and unescaped inner quotes inside JSON string literals
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+
+    if (ch === '\n') {
+      out += '\\n';
+      continue;
+    }
+    if (ch === '\t') {
+      out += '\\t';
+      continue;
+    }
+
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      const next = text[j];
+      const closesString =
+        next === undefined ||
+        next === ':' ||
+        next === '}' ||
+        next === ']' ||
+        (next === ',' && isValidJsonNextToken(text, j + 1));
+
+      if (closesString) {
+        inString = false;
+        out += '"';
+      } else {
+        out += '\\"';
+      }
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+function tryParseJsonCandidate(candidate) {
+  const trimmed = String(candidate || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/^(?:json\s*\n)?(?:copy code\s*\n)?/i, '')
+    .trim();
+  if (!trimmed) return null;
+
+  const attempts = [trimmed, repairJsonString(trimmed)];
+
+  // Salvage truncated JSON arrays/objects (e.g. cut off near the end of posts array)
+  if (/"(?:posts|threads|thread|items)"\s*:\s*\[/i.test(trimmed)) {
+    const lastObjEnd = trimmed.lastIndexOf('}');
+    if (lastObjEnd > 0) {
+      const salvaged = `${trimmed.slice(0, lastObjEnd + 1)}]}`;
+      attempts.push(salvaged, repairJsonString(salvaged));
+    }
+  }
+
+  for (const attempt of attempts) {
+    try {
+      const parsed = JSON.parse(attempt);
+      const extracted = extractPostsFromParsedObject(parsed);
+      if (extracted && extracted.posts.length > 0) {
+        return extracted;
+      }
+    } catch {
+      // Try next repair strategy
+    }
+  }
+
+  return null;
+}
+
+function extractBalancedObjectFrom(text, openIdx) {
+  if (openIdx < 0 || text[openIdx] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return text.slice(openIdx, i + 1);
+      }
+    }
+  }
+  return text.slice(openIdx);
+}
+
+function unescapeJsonFragment(str) {
+  return String(str || '')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function extractPostsFromBrokenJsonText(rawText) {
+  const keyRe = /"(?:content|text|post|body|message)"\s*:\s*"/gi;
+  const posts = [];
+  let m;
+
+  while ((m = keyRe.exec(rawText)) !== null) {
+    let i = m.index + m[0].length;
+    let buf = '';
+    let escaped = false;
+
+    while (i < rawText.length) {
+      const ch = rawText[i];
+      if (escaped) {
+        buf += `\\${ch}`;
+        escaped = false;
+        i++;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < rawText.length && /\s/.test(rawText[j])) j++;
+        const next = rawText[j];
+        if (
+          next === undefined ||
+          next === '}' ||
+          next === ']' ||
+          (next === ',' && isValidJsonNextToken(rawText, j + 1))
+        ) {
+          i++;
+          break;
+        }
+      }
+      buf += ch;
+      i++;
+    }
+
+    const cleaned = unescapeJsonFragment(buf);
+    if (cleaned.length >= 10) {
+      posts.push(cleaned);
+    }
+    keyRe.lastIndex = Math.max(keyRe.lastIndex, i);
+  }
+
+  if (posts.length < 2) return null;
+
+  const grabMeta = (fieldRe) => {
+    const match = rawText.match(fieldRe);
+    return match ? unescapeJsonFragment(match[1]) : '';
+  };
+
+  return {
+    sahabahName: grabMeta(/"(?:sahabahName|sahabah_name|sahabah)"\s*:\s*"((?:[^"\\]|\\.)*)"/i),
+    storyTitle: grabMeta(/"(?:storyTitle|story_title|title)"\s*:\s*"((?:[^"\\]|\\.)*)"/i),
+    referencesText: grabMeta(/"(?:referencesText|references_text|references)"\s*:\s*"((?:[^"\\]|\\.)*)"/i),
+    posts,
+  };
+}
+
 export function parseRawStoryOutput(rawText) {
-  const raw = String(rawText || '').trim();
+  const raw = String(rawText || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
   if (!raw) {
     return { sahabahName: '', storyTitle: '', referencesText: '', posts: [] };
   }
 
-  // Try extracting JSON block first (handles markdown ```json ... ``` wrappers)
-  const jsonBlock =
-    raw.match(/```json\s*([\s\S]*?)```/i)?.[1] ||
-    raw.match(/(\{[\s\S]*"posts"\s*:\s*\[[\s\S]*\]\s*[\s\S]*\})/)?.[1] ||
-    raw;
-
-  try {
-    const parsed = JSON.parse(jsonBlock.trim());
-    if (parsed && Array.isArray(parsed.posts) && parsed.posts.length > 0) {
-      return {
-        sahabahName: String(parsed.sahabahName || '').trim(),
-        storyTitle: String(parsed.storyTitle || '').trim(),
-        referencesText: String(parsed.referencesText || '').trim(),
-        posts: parsed.posts
-          .map((p) => (typeof p === 'string' ? p : String(p?.content || '')))
-          .map((c) => c.trim())
-          .filter(Boolean),
-      };
-    }
-  } catch {
-    // Fall back to numbered / paragraph thread parsing
+  // Stage 1 & 2: Collect JSON candidates (fenced code blocks, balanced objects around "posts", outer braces)
+  const candidates = [];
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (match[1]) candidates.push(match[1]);
   }
 
-  const normalized = raw.replace(/\r\n/g, '\n');
-  const numberedSplits = normalized
-    .split(/\n(?=(?:Thread\s*)?\d{1,2}[\/\.\)\]:]\s+)/i)
-    .map((block) =>
-      block
-        .replace(/^(?:Thread\s*)?\d{1,2}(?:\/\d{1,2})?[\/\.\)\]:]?\s*/i, '')
-        .trim()
-    )
+  const postsKeyIdx = raw.search(/"(?:posts|threads|thread|items)"\s*:\s*\[/i);
+  if (postsKeyIdx !== -1) {
+    const openIdx = raw.lastIndexOf('{', postsKeyIdx);
+    if (openIdx !== -1) {
+      const balanced = extractBalancedObjectFrom(raw, openIdx);
+      if (balanced) candidates.push(balanced);
+    }
+  }
+
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(raw.slice(firstBrace, lastBrace + 1));
+  } else if (firstBrace !== -1) {
+    candidates.push(raw.slice(firstBrace));
+  }
+
+  const firstBracket = raw.indexOf('[');
+  const lastBracket = raw.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    candidates.push(raw.slice(firstBracket, lastBracket + 1));
+  }
+
+  candidates.push(raw);
+
+  const seen = new Set();
+  for (const cand of candidates) {
+    const key = cand.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const extracted = tryParseJsonCandidate(key);
+    if (extracted && extracted.posts.length >= 2) {
+      return extracted;
+    }
+  }
+
+  // Stage 3: Recover posts from heavily malformed JSON containing multiple "content"/"text" fields
+  const recovered = extractPostsFromBrokenJsonText(raw);
+  if (recovered && recovered.posts.length >= 2) {
+    return recovered;
+  }
+
+  // Stage 4: Plaintext multi-thread parsing (numbered threads, horizontal rules, or paragraphs)
+  const cleanedPlain = raw
+    .replace(/^(?:json\s*\n)?(?:copy code\s*\n)?/i, '')
+    .trim();
+
+  const headerLinePattern =
+    /(?:^|\n)(?=(?:[\u{1F300}-\u{1FAFF}\s#*\[\(]*)(?:(?:Thread|Post|Part|Tweet|Siri)\s*#?\s*\d{1,2}(?:\s*\/\s*\d{1,2})?|\d{1,2}\s*\/\s*\d{1,2}|\d{1,2}[.\)\]:])(?:\*{0,2}[\]\)]?)(?:\s*[:.\-—]?\s+|\s*\n))/iu;
+  const headerStripPattern =
+    /^(?:[\u{1F300}-\u{1FAFF}\s#*\[\(]*)(?:(?:Thread|Post|Part|Tweet|Siri)\s*#?\s*\d{1,2}(?:\s*\/\s*\d{1,2})?|\d{1,2}\s*\/\s*\d{1,2}|\d{1,2}[.\)\]:])(?:\*{0,2}[\]\)]?)\s*[:.\-—]?\s*/iu;
+
+  const numberedSplits = cleanedPlain
+    .split(headerLinePattern)
+    .map((block) => block.replace(headerStripPattern, '').trim())
     .filter((b) => b.length >= 15);
 
-  const posts =
-    numberedSplits.length >= 4
-      ? numberedSplits
-      : normalized
-          .split(/\n{2,}/)
-          .map((b) => b.trim())
-          .filter((b) => b.length >= 15);
+  if (numberedSplits.length >= 2) {
+    return {
+      sahabahName: '',
+      storyTitle: '',
+      referencesText: '',
+      posts: numberedSplits,
+    };
+  }
+
+  const ruleSplits = cleanedPlain
+    .split(/\n\s*(?:---+|\*\*\*+|___+)\s*\n/)
+    .map((b) => b.replace(headerStripPattern, '').trim())
+    .filter((b) => b.length >= 15);
+
+  if (ruleSplits.length >= 2) {
+    return {
+      sahabahName: '',
+      storyTitle: '',
+      referencesText: '',
+      posts: ruleSplits,
+    };
+  }
+
+  const paragraphSplits = cleanedPlain
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter((b) => b.length >= 15 && !/^[\{\}\[\],]+$/.test(b));
 
   return {
     sahabahName: '',
     storyTitle: '',
     referencesText: '',
-    posts,
+    posts: paragraphSplits,
   };
 }
 
@@ -356,20 +677,106 @@ const COMPOSITION_SLOTS = [
   'CAMERA & POSITION: Place the storyteller SEATED AT A WOODEN DESK near the CENTER-RIGHT foreground, immersed in reading or explaining the historic scroll with warm lantern light.',
 ];
 
-function sanitizeShortMalayText(text, maxWords = 6, fallback = 'KISAH SAHABAT NABI') {
+const DANGLING_END_WORDS = new Set([
+  'yang', 'dan', 'atau', 'di', 'ke', 'dari', 'daripada', 'untuk', 'kepada',
+  'pada', 'dengan', 'dalam', 'bila', 'masa', 'ketika', 'kalau', 'jika',
+  'sebab', 'kerana', 'tapi', 'tetapi', 'lepas', 'selepas', 'sebelum', 'macam',
+  'seperti', 'oleh', 'akan', 'telah', 'sudah', 'tengah', 'sedang', 'adalah',
+  'ialah', 'bahawa', 'pun', 'juga', 'lagi', 'masih', 'ini', 'itu', 'yg', 'utk',
+  'dgn', 'the', 'a', 'an', 'to', 'of', 'in', 'on', 'for', 'and', 'that',
+  'which', 'with',
+]);
+
+function stripDanglingWords(words) {
+  const out = [...words];
+  while (out.length > 0) {
+    const lastClean = out[out.length - 1].toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!lastClean || DANGLING_END_WORDS.has(lastClean)) {
+      out.pop();
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+export function sanitizeShortMalayText(text, maxWords = 6, fallback = 'KISAH SAHABAT NABI') {
   const cleaned = String(text || '')
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/["'`\n\r]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return fallback;
-  const words = cleaned.split(' ').slice(0, maxWords);
-  return words.join(' ');
+
+  // Prefer the first complete sentence/clause when it fits cleanly within maxWords
+  const firstClauseMatch = cleaned.match(/^([^.!?\n;—]+[.!?]?)/);
+  if (firstClauseMatch) {
+    const clause = firstClauseMatch[1].replace(/[,:;—-]+$/g, '').trim();
+    const clauseWords = clause.split(' ').filter(Boolean);
+    if (clauseWords.length >= 2 && clauseWords.length <= maxWords) {
+      const trimmed = stripDanglingWords(clauseWords);
+      if (trimmed.length >= 2) {
+        return trimmed.join(' ');
+      }
+    }
+  }
+
+  const sliced = cleaned.split(' ').filter(Boolean).slice(0, maxWords);
+  const completeWords = stripDanglingWords(sliced);
+  if (completeWords.length < 2) return fallback;
+  return completeWords.join(' ').replace(/[,:;—-]+$/g, '').trim() || fallback;
+}
+
+export function summarizeThreadBeatForTornNote(postText, fallback = 'BABAK PENTING KISAH') {
+  const stripped = String(postText || '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/^(?:okay\s+back\s+to\s+the\s+story[.!\s]*|thread\s*#?\d+\s*[:\-]?\s*|part\s*#?\d+\s*[:\-]?\s*)/i, '')
+    .replace(/["'`\n\r]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!stripped) return fallback;
+
+  // If the opening sentence itself is a crisp 2-5 word complete thought, keep it intact
+  const firstSentenceMatch = stripped.match(/^([^.!?]+[.!?])/);
+  if (firstSentenceMatch) {
+    const sentence = firstSentenceMatch[1].trim();
+    const sWords = sentence.split(' ').filter(Boolean);
+    if (sWords.length >= 2 && sWords.length <= 5) {
+      const cleanedWords = stripDanglingWords(sWords);
+      if (cleanedWords.length >= 2) {
+        return cleanedWords.join(' ').replace(/[,:;—-]+$/g, '').trim();
+      }
+    }
+  }
+
+  const low = stripped.toLowerCase();
+  if (/ekonomi|boikot|sekatan|kebulur|dagang|perniagaan/.test(low)) return 'TEKANAN EKONOMI MAKKAH';
+  if (/syarat|perjanjian|ugut|halang|larang/.test(low)) return 'SYARAT BERAT DIKENAKAN';
+  if (/hijrah|madinah|berangkat|melarikan|keluar dari makkah/.test(low)) return 'PERJALANAN HIJRAH BERMULA';
+  if (/perang|pedang|panah|musuh|battle|uhud|badar|rom|parsi|benteng/.test(low)) return 'DETIK PERJUANGAN SAHABAT';
+  if (/menangis|air mata|sedih|doa|sujud|masjid|solat|azan/.test(low)) return 'DOA MENYENTUH HATI';
+  if (/umar|khalifah|gabenor|harta|dinar|dirham|istana|pasar|miskin|sedekah/.test(low)) return 'KEADILAN & AMANAH PEMIMPIN';
+  if (/syahid|gugur|wafat|terkorban|akhir hayat/.test(low)) return 'PENGORBANAN HINGGA AKHIR';
+  if (/peluk islam|syahadah|iman|dakwah|tauhid/.test(low)) return 'TEGUH MEMPERTAHAN IMAN';
+
+  return sanitizeShortMalayText(stripped, 4, fallback);
+}
+
+export function isPromoSellingPost(post) {
+  const text = typeof post === 'string' ? post : String(post?.content || '');
+  const low = text.toLowerCase();
+  return (
+    /https?:\/\/\S+/i.test(text) ||
+    /\b(shopee|lazada|tiktok\s*shop|tiktok|pinduoduo|yangkeduo)\b\s*[:\-]/i.test(low) ||
+    /\b(s\.shopee|shopee\.com|s\.lazada|lazada\.com|vt\.tiktok|shop\.tiktok|mobile\.yangkeduo|pinduoduo\.com)\b/i.test(low) ||
+    /pause iklan|try beli dekat sini|boleh lah try beli|beli dekat sini|link produk|shopping link|affiliate/i.test(low)
+  );
 }
 
 function inferDeterministicVisualSpec(postText, index, total, topic, sahabahName) {
   const low = String(postText || '').toLowerCase();
-  const isPromo = /https?:\/\//i.test(postText) || /pause iklan/i.test(low);
+  const isPromo = isPromoSellingPost(postText);
 
   if (index === 0) {
     return {
@@ -410,8 +817,8 @@ function inferDeterministicVisualSpec(postText, index, total, topic, sahabahName
         'He looks intensely focused and moved, leaning forward with clenched fist near his chest as if recounting a heroic historic turning point.',
       setting:
         'Dramatic dusk desert valley horizon viewed beyond a stone fortress parapet, distant torches and dusty golden clouds in moody cinematic lighting — zero faces or human figures in the historical background.',
-      headline: `BAHAGIAN ${index + 1}`,
-      tornNote: sanitizeShortMalayText(postText, 6, 'DETIK PALING MENDEBARKAN!'),
+      headline: 'DETIK PERJUANGAN',
+      tornNote: summarizeThreadBeatForTornNote(postText, 'DETIK PALING MENDEBARKAN!'),
     };
   }
 
@@ -421,8 +828,8 @@ function inferDeterministicVisualSpec(postText, index, total, topic, sahabahName
         'He has a deeply touched, contemplative expression with one hand resting softly over his heart and his left hand holding dark prayer beads (misbaha).',
       setting:
         'Inside a tranquil antique stone courtyard mosque corridor with warm lantern light casting soft arches across sandstone walls at dawn, subtle ink sketches of calligraphy borders — strictly empty of other people.',
-      headline: `SAAT MENYENTUH HATI`,
-      tornNote: sanitizeShortMalayText(postText, 6, 'HATI TERUS TERSENTUH'),
+      headline: 'SAAT MENYENTUH HATI',
+      tornNote: summarizeThreadBeatForTornNote(postText, 'HATI TERUS TERSENTUH'),
     };
   }
 
@@ -432,18 +839,27 @@ function inferDeterministicVisualSpec(postText, index, total, topic, sahabahName
         'He looks surprised and intrigued with raised eyebrows, gesturing toward a rolled parchment scroll and a few antique gold coins / simple clay vessel resting on a wooden table.',
       setting:
         'Warm lantern-lit classical stone hall and desert archive desk with brass inkwell, rolled parchment records, and carved Islamic arches in the background — no background faces.',
-      headline: `PLOT TWIST KISAH NI`,
-      tornNote: sanitizeShortMalayText(postText, 6, 'TAK SANGKA MACAM NI'),
+      headline: 'PLOT TWIST KISAH NI',
+      tornNote: summarizeThreadBeatForTornNote(postText, 'TAK SANGKA MACAM NI'),
     };
   }
+
+  const beatSummary = summarizeThreadBeatForTornNote(postText, 'BABAK PENENTU KISAH');
+  const semanticHeadline = /ekonomi|boikot|sekatan|dagang/i.test(low)
+    ? 'TEKANAN EKONOMI QURAISY'
+    : /syarat|perjanjian|ugut/i.test(low)
+      ? 'UJIAN & SYARAT BERAT'
+      : /hijrah|madinah/i.test(low)
+        ? 'LANGKAH MENUJU HIJRAH'
+        : 'TITIK PERUBAHAN KISAH';
 
   return {
     action:
       'He is in an expressive mid-storytelling gesture, slightly leaning forward with bright curious eyes as he explains the next twist clearly with one hand raised.',
     setting:
       'Warm textured archival study backdrop with faint vintage desert map lines, lantern glow, and antique stone arch silhouette in the distance.',
-    headline: `SAMBUNGAN #${index + 1}`,
-    tornNote: sanitizeShortMalayText(postText, 6, 'SAMBUNG KISAH SAHABAT'),
+    headline: semanticHeadline,
+    tornNote: beatSummary,
   };
 }
 
@@ -475,37 +891,59 @@ export async function generateTailoredImagePrompts({
   posts = [],
   indices = [],
   hasReferenceImage = false,
+  excludePromo = true,
 } = {}) {
   const normalizedPosts = (Array.isArray(posts) ? posts : []).map((p) =>
     typeof p === 'string' ? p : String(p?.content || '')
   );
-  const targetIndices = (Array.isArray(indices) && indices.length > 0
+  const rawIndices = (Array.isArray(indices) && indices.length > 0
     ? indices
     : normalizedPosts.map((_, i) => i)
   ).filter((i) => Number.isInteger(i) && i >= 0 && i < normalizedPosts.length);
+
+  const targetIndices = excludePromo
+    ? rawIndices.filter((i) => !isPromoSellingPost(normalizedPosts[i]))
+    : rawIndices;
 
   if (targetIndices.length === 0) return [];
 
   const total = normalizedPosts.length;
   let aiSpecsByIndex = {};
 
-  // Use OpenRouter when configured to craft tightly story-matched Malay headlines & dynamic camera positioning
+  // Use OpenRouter in parallel chunks to craft tightly story-matched Malay summaries & dynamic camera framing
   if (process.env.OPENROUTER_API_KEY) {
     try {
-      const threadsInput = targetIndices
-        .map((idx) => `Thread ${idx + 1}/${total} (Assigned framing slot: ${COMPOSITION_SLOTS[idx % COMPOSITION_SLOTS.length]}): ${normalizedPosts[idx]}`)
-        .join('\n\n');
+      const chunks = [];
+      for (let i = 0; i < targetIndices.length; i += 6) {
+        chunks.push(targetIndices.slice(i, i + 6));
+      }
       const sys =
         'You are an Islamic History Art Director designing illustrated 4:5 Meta Threads storyboard panels in Bahasa Melayu. Return strict JSON only.';
-      const usr = `Story Topic: ${topic}\nSahabah: ${sahabahName}\n\nFor EACH requested thread index below, return a JSON object mapping thread index (0-based integer string) to:\n- "positionSpec": follow the assigned framing slot (e.g. standing on left, sitting on right, standing center-left, seated at desk, kneeling left) so consecutive slides NEVER look identical or always stuck in the dead center\n- "action": expressive situational pose & gesture depicting that exact moment in the thread (holding scroll, pointing at ledger, looking stunned at wooden chest, sitting reflectively with misbaha, etc. — NO Prophet/Sahabah faces)\n- "setting": concrete historical environment & props matching that thread beat (ancient stone hall, Makkah Tan'im hillside at sunset with empty horizon, modest mudbrick home interior, desert horizon, wooden ledger desk — ZERO background human silhouettes)\n- "headline": 2 to 4 punchy uppercase Bahasa Melayu words for top banner\n- "tornNote": 3 to 6 punchy uppercase Bahasa Melayu words summarizing that exact thread beat (NO URLs)\n\nThreads:\n${threadsInput}\n\nReturn ONLY JSON like {"0":{"positionSpec":"...","action":"...","setting":"...","headline":"...","tornNote":"..."}}`;
-      const raw = await Promise.race([
-        executeAiTask(sys, usr, true, { module: 'sahabah-art-director' }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Art director timeout')), 8000)),
-      ]);
-      const jsonMatch = String(raw || '').match(/\{[\s\S]*\}/)?.[0];
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch);
-        if (parsed && typeof parsed === 'object') aiSpecsByIndex = parsed;
+
+      const chunkResults = await Promise.all(
+        chunks.map(async (chunkIndices) => {
+          const threadsInput = chunkIndices
+            .map(
+              (idx) =>
+                `Thread ${idx + 1}/${total} (Assigned framing slot: ${COMPOSITION_SLOTS[idx % COMPOSITION_SLOTS.length]}): ${normalizedPosts[idx]}`
+            )
+            .join('\n\n');
+          const usr = `Story Topic: ${topic}\nSahabah: ${sahabahName}\n\nFor EACH requested thread index below, return a JSON object mapping thread index (0-based integer string) to:\n- "positionSpec": follow the assigned framing slot (e.g. standing on left, sitting on right, standing center-left, seated at desk, kneeling left) so consecutive slides NEVER look identical\n- "action": expressive situational pose & gesture depicting that exact moment in the thread (NO Prophet/Sahabah faces)\n- "setting": concrete historical environment & props matching that thread beat (ZERO background human silhouettes)\n- "headline": 2 to 4 complete uppercase Bahasa Melayu words for top banner summarizing the theme (NEVER generic "SAMBUNGAN #16")\n- "tornNote": a COMPLETE, grammatically self-contained 2 to 5 word uppercase Bahasa Melayu summary of that thread's key point (NEVER copy cut-off text mid-sentence, NEVER end with dangling words like YANG, DAN, UNTUK, BILA, DI, KE, DARI, TAPI, SEBAB; NO URLs)\n\nThreads:\n${threadsInput}\n\nReturn ONLY JSON like {"0":{"positionSpec":"...","action":"...","setting":"...","headline":"...","tornNote":"..."}}`;
+          const raw = await Promise.race([
+            executeAiTask(sys, usr, true, { module: 'sahabah-art-director' }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Art director timeout')), 25000)),
+          ]);
+          const jsonMatch = String(raw || '').match(/\{[\s\S]*\}/)?.[0];
+          if (jsonMatch) {
+            const parsed = JSON.parse(jsonMatch);
+            return parsed && typeof parsed === 'object' ? parsed : {};
+          }
+          return {};
+        })
+      );
+
+      for (const parsedChunk of chunkResults) {
+        Object.assign(aiSpecsByIndex, parsedChunk);
       }
     } catch {
       // Fall back cleanly to deterministic story-beat art direction
@@ -521,8 +959,8 @@ export async function generateTailoredImagePrompts({
     const positionSpec = `${slotPosition}${extraPos}`;
     const action = String(aiSpec?.action || fallback.action).trim();
     const setting = String(aiSpec?.setting || fallback.setting).trim();
-    const headline = sanitizeShortMalayText(aiSpec?.headline || fallback.headline, 5, fallback.headline).toUpperCase();
-    const tornNote = sanitizeShortMalayText(aiSpec?.tornNote || fallback.tornNote, 7, fallback.tornNote).toUpperCase();
+    const headline = sanitizeShortMalayText(aiSpec?.headline || fallback.headline, 4, fallback.headline).toUpperCase();
+    const tornNote = sanitizeShortMalayText(aiSpec?.tornNote || fallback.tornNote, 5, fallback.tornNote).toUpperCase();
 
     return {
       index: idx,

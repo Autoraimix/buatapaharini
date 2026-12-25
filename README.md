@@ -1,4 +1,4 @@
-# BeliApaHarini — Smart Price Finder (PWA + SQLite)
+# BuatApaHarini — Creator Studio & Smart Price Finder (PWA + SQLite)
 
 A mobile-first Progressive Web App (PWA) and full-width desktop storefront powered by **React + Vite + Tailwind CSS**, **Node.js / Express**, and **SQLite** (`better-sqlite3`).
 
@@ -34,7 +34,7 @@ A mobile-first Progressive Web App (PWA) and full-width desktop storefront power
    npm run build
    npm start
    ```
-5. Run automated Full-Stack QA:
+5. Run automated Full-Stack QA (`npm test` runs only the fast offline regression tests):
    ```powershell
    npm run qa
    ```

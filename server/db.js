@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const dbPath = path.resolve(process.env.DB_PATH || './data/harinijualapa.db');
+const dbPath = path.resolve(process.env.DB_PATH || './data/buatapaharini.db');
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
 const db = new Database(dbPath);
@@ -93,9 +93,6 @@ export function initDatabase() {
     db.exec('ALTER TABLE products ADD COLUMN tiktok_rating REAL');
     db.exec('UPDATE products SET tiktok_rating = reliability_score');
   }
-  db.exec(
-    'UPDATE products SET shopee_rating = reliability_score, tiktok_rating = reliability_score WHERE shopee_rating = 4.8 AND tiktok_rating = 4.8 AND reliability_score != 4.8'
-  );
 
   const extraCols = [
     ['lazada_url', "TEXT NOT NULL DEFAULT ''"],
@@ -246,6 +243,7 @@ export function initDatabase() {
       published_at TEXT,
       error_message TEXT,
       threads_post_id TEXT,
+      drip_progress TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
@@ -359,7 +357,54 @@ export function initDatabase() {
       status TEXT NOT NULL DEFAULT 'draft',
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
+
+    CREATE TABLE IF NOT EXISTS activity_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      status TEXT NOT NULL CHECK(status IN ('success', 'error')),
+      category TEXT NOT NULL DEFAULT 'system',
+      action TEXT NOT NULL,
+      message TEXT NOT NULL DEFAULT '',
+      actor TEXT NOT NULL DEFAULT 'system',
+      method TEXT,
+      path TEXT,
+      http_status INTEGER,
+      duration_ms INTEGER,
+      metadata TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_status ON activity_logs(status);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_category ON activity_logs(category);
+
+    CREATE TABLE IF NOT EXISTS video_projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      kicker TEXT NOT NULL DEFAULT 'KISAH SAHABAT NABI',
+      raw_story TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      visual_style TEXT NOT NULL DEFAULT 'paper-craft',
+      bgm_preset TEXT NOT NULL DEFAULT 'calm-relaxing',
+      bgm_custom_path TEXT NOT NULL DEFAULT '',
+      bgm_volume REAL NOT NULL DEFAULT 0.16,
+      gemini_url TEXT NOT NULL DEFAULT 'https://gemini.google.com/app',
+      ref_image_path TEXT NOT NULL DEFAULT '',
+      shots_json TEXT NOT NULL DEFAULT '[]',
+      references_json TEXT NOT NULL DEFAULT '[]',
+      preview_audio_rel TEXT NOT NULL DEFAULT '',
+      final_video_rel TEXT NOT NULL DEFAULT '',
+      render_meta_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
   `);
+
+  const postCols = db.prepare('PRAGMA table_info(threads_posts)').all().map((c) => c.name);
+  if (!postCols.includes('drip_progress')) {
+    db.exec('ALTER TABLE threads_posts ADD COLUMN drip_progress TEXT');
+  }
 
   const adminCount = db.prepare('SELECT COUNT(*) AS count FROM admin_users').get().count;
   if (adminCount === 0) {
@@ -372,8 +417,8 @@ export function initDatabase() {
   }
 
   const defaults = [
-    ['store_name', 'BeliApaHarini'],
-    ['store_handle', '@beliapaharini'],
+    ['store_name', 'BuatApaHarini'],
+    ['store_handle', '@buatapaharini'],
     [
       'store_tagline',
       'Compare prices across online stores and find the best deal in one place.',
@@ -389,10 +434,10 @@ export function initDatabase() {
 
   // Migrate existing SQLite store branding cleanly without touching products/data
   db.prepare(
-    "UPDATE settings SET value = 'BeliApaHarini' WHERE key = 'store_name' AND value = 'HariniJualApa'"
+    "UPDATE settings SET value = 'BuatApaHarini' WHERE key = 'store_name' AND value IN ('HariniJualApa', 'BeliApaHarini')"
   ).run();
   db.prepare(
-    "UPDATE settings SET value = '@beliapaharini' WHERE key = 'store_handle' AND value = '@harinijualapa'"
+    "UPDATE settings SET value = '@buatapaharini' WHERE key = 'store_handle' AND value IN ('@harinijualapa', '@beliapaharini')"
   ).run();
   db.prepare(
     "UPDATE settings SET value = 'Compare prices across online stores and find the best deal in one place.' WHERE key = 'store_tagline' AND value LIKE '%Shopee%'"

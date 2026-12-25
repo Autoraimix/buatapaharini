@@ -43,6 +43,26 @@ async function waitForTabComplete(tabId, timeoutMs = 20000) {
   return null;
 }
 
+async function ensureGeminiRunnerReady(tabId) {
+  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 300));
+  const checkRes = await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      func: () =>
+        typeof window.sendPromptToGeminiTab === 'function' &&
+        typeof window.generateImageInGeminiTab === 'function',
+    })
+    .catch(() => null);
+  const ready = Boolean(checkRes?.[0]?.result);
+  if (!ready) {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['gemini_runner.js'],
+    });
+  }
+}
+
 async function runGeminiTwoAgentStory({ adminTabId, requestId, payload }) {
   const targetUrl = payload?.geminiUrl || GEMINI_TARGET_URL;
   sendProgress(adminTabId, requestId, 'opening_gemini', 'Opening fresh Gemini Web chat...');
@@ -59,6 +79,7 @@ async function runGeminiTwoAgentStory({ adminTabId, requestId, payload }) {
   });
 
   // Agent 1: Scholar & Hayatus Sahabah Fact-Checker
+  await ensureGeminiRunnerReady(geminiTab.id);
   sendProgress(
     adminTabId,
     requestId,
@@ -80,6 +101,7 @@ async function runGeminiTwoAgentStory({ adminTabId, requestId, payload }) {
   }
 
   // Agent 2: Storyteller in chosen voice/persona inside SAME Gemini chat
+  await ensureGeminiRunnerReady(geminiTab.id);
   sendProgress(
     adminTabId,
     requestId,
@@ -147,6 +169,7 @@ async function runGeminiImagesBatch({ adminTabId, requestId, payload }) {
     );
 
     const refToAttach = i === 0 ? payload?.referenceDataUrl || null : null;
+    await ensureGeminiRunnerReady(geminiTab.id);
     const execRes = await chrome.scripting.executeScript({
       target: { tabId: geminiTab.id },
       func: (prompt, refUrl) => window.generateImageInGeminiTab(prompt, refUrl),

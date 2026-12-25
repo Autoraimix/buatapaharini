@@ -3,6 +3,8 @@ import db from '../db.js';
 import { executeAiTask, runOpenRouterCascade, safeParseJSON, OPENROUTER_MODELS } from './openrouter.js';
 import { getPersonaPrompt } from './personas.js';
 import { classifyError } from './errorClassifier.js';
+import { isAutomationPaused } from './threadsQueue.js';
+import { recordActivityLog } from '../activityLog.js';
 
 const PARTICIPATION_MIN = 0.4;
 const PARTICIPATION_MAX = 0.6;
@@ -538,11 +540,23 @@ async function publishReply(text, replyToMediaId, accessToken) {
   return replyId;
 }
 
+let replyQueueRunning = false;
+
+// Same overlap guard as processThreadsQueue
 export async function processReplyQueue() {
-  const pauseConfig = db
-    .prepare("SELECT value FROM system_config WHERE key = 'automation_paused'")
-    .get();
-  if (pauseConfig?.value === 'true') {
+  if (replyQueueRunning) {
+    return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'Queue already running' };
+  }
+  replyQueueRunning = true;
+  try {
+    return await runReplyQueue();
+  } finally {
+    replyQueueRunning = false;
+  }
+}
+
+async function runReplyQueue() {
+  if (isAutomationPaused()) {
     return { processed: 0, success: 0, failed: 0, retried: 0, skipped: 0, message: 'Automation paused' };
   }
 
@@ -571,6 +585,14 @@ export async function processReplyQueue() {
         new Date().toISOString(),
         job.id
       );
+      recordActivityLog({
+        status: 'error',
+        category: 'threads',
+        actor: 'reply-worker',
+        action: `Scheduled Reply Failed • @${job.account_username || 'unknown'}`,
+        message: 'Account missing or has no API token',
+        metadata: { jobId: job.id, batchId: job.batch_id },
+      });
       result.failed++;
       continue;
     }
@@ -581,12 +603,27 @@ export async function processReplyQueue() {
 
     await new Promise((r) => setTimeout(r, 3_000 + Math.random() * 12_000));
 
+    // The reply may have been cancelled or paused during the delay
+    const current = db.prepare('SELECT status FROM threads_reply_jobs WHERE id = ?').get(job.id);
+    if (current?.status !== 'scheduled' || isAutomationPaused()) {
+      result.skipped++;
+      continue;
+    }
+
     try {
       const replyId = await publishReply(job.reply_text, job.target_media_id, job.account_api_key);
       const now = new Date().toISOString();
       db.prepare(
         "UPDATE threads_reply_jobs SET status = 'published', published_at = ?, threads_reply_id = ?, error_message = NULL, updated_at = ? WHERE id = ?"
       ).run(now, replyId, now, job.id);
+      recordActivityLog({
+        status: 'success',
+        category: 'threads',
+        actor: 'reply-worker',
+        action: `Scheduled Reply Published • @${job.account_username || 'unknown'}`,
+        message: `Published reply (ID: ${replyId})`,
+        metadata: { jobId: job.id, replyId, batchId: job.batch_id },
+      });
       result.success++;
     } catch (err) {
       const rawBody = err?.rawBody ?? err?.message ?? '';
@@ -616,6 +653,14 @@ export async function processReplyQueue() {
           new Date().toISOString(),
           job.id
         );
+        recordActivityLog({
+          status: 'error',
+          category: 'threads',
+          actor: 'reply-worker',
+          action: `Scheduled Reply Failed • @${job.account_username || 'unknown'}`,
+          message: rawBody.slice(0, 300) || 'Reply publish failed',
+          metadata: { jobId: job.id, batchId: job.batch_id, errorType: classified.type },
+        });
         result.failed++;
       }
     }

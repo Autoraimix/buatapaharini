@@ -1,4 +1,4 @@
-# Full-Stack Self-Review & QA Protocol (HariniJualApa)
+# Full-Stack Self-Review & QA Protocol (BuatApaHarini)
 
 Adapted and improvised from Raxzon Launcher QA & Review Standards for **React + Vite PWA + Express + SQLite**.
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import db from '../db.js';
 import { executeAiTask } from './openrouter.js';
 import { getPersonaPrompt } from './personas.js';
+import { recordActivityLog } from '../activityLog.js';
 
 const MIN_GAP_MS = 45 * 60 * 1000;
 const MAX_ATTEMPTS = 150;
@@ -140,7 +141,29 @@ ${recentContext}${learningContext}${instructionsContext}`;
   return raw.trim().replace(/^["']|["']$/g, '');
 }
 
+const LAST_RUN_KEY = 'auto_post_last_run';
+const localToday = () => new Date().toLocaleDateString('en-CA');
+
+let generating = false;
+
 export async function generateDailyAutoPosts() {
+  if (generating) return { generated: 0, skipped: 0, errors: 0, message: 'Already generating' };
+  generating = true;
+  try {
+    return await runDailyAutoPosts();
+  } finally {
+    generating = false;
+  }
+}
+
+// Called at startup and hourly: a PC that is off or asleep at midnight still gets today's posts
+export async function catchUpDailyAutoPosts() {
+  const lastRun = db.prepare('SELECT value FROM system_config WHERE key = ?').get(LAST_RUN_KEY)?.value;
+  return lastRun === localToday() ? null : generateDailyAutoPosts();
+}
+
+async function runDailyAutoPosts() {
+  const runDate = localToday();
   const stats = { generated: 0, skipped: 0, errors: 0 };
 
   const accounts = db
@@ -149,74 +172,41 @@ export async function generateDailyAutoPosts() {
 
   if (accounts.length === 0) return stats;
 
-  const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'UTC' });
-
-  const existingToday = db
-    .prepare(
-      `SELECT account_id, scheduled_at FROM threads_scheduled_posts
-       WHERE source = 'auto' AND substr(scheduled_at, 1, 10) = ?`
-    )
-    .all(todayStr);
-
-  const autoCountByAccount = new Map();
-  for (const row of existingToday) {
-    autoCountByAccount.set(row.account_id, (autoCountByAccount.get(row.account_id) ?? 0) + 1);
-  }
-
-  const allTodayPosts = db
-    .prepare(
-      `SELECT scheduled_at FROM threads_scheduled_posts
-       WHERE status IN ('pending', 'draft') AND substr(scheduled_at, 1, 10) = ?`
-    )
-    .all(todayStr);
-
-  const takenTimes = allTodayPosts.map((r) => new Date(r.scheduled_at));
-
   for (const account of accounts) {
     try {
-      const alreadyGenerated = autoCountByAccount.get(account.id) ?? 0;
       const maxPerDay = parseInt(account.auto_post_max_per_day ?? '1', 10) || 1;
       const targetToday = maxPerDay === 1 ? 1 : Math.random() > 0.5 ? 2 : 1;
-      const needed = targetToday - alreadyGenerated;
-
-      if (needed <= 0) {
-        stats.skipped++;
-        continue;
-      }
-
       const timezone = account.timezone ?? 'Asia/Kuala_Lumpur';
       const windowStart = account.auto_post_window_start ?? '08:00';
       const windowEnd = account.auto_post_window_end ?? '22:00';
 
-      let times = pickUniqueTimes(needed, todayStr, timezone, windowStart, windowEnd, takenTimes);
-      let rolledToTomorrow = false;
-
-      if (times.length === 0) {
-        const tomorrowStr = new Date(new Date(`${todayStr}T00:00:00Z`).getTime() + 86_400_000)
-          .toLocaleDateString('en-CA', { timeZone: 'UTC' });
-        const tomorrowTaken = db
+      // Days are the account's local days; use tomorrow only when today's window has already closed
+      let times = [];
+      for (const dayOffset of [0, 1]) {
+        const day = new Date(Date.now() + dayOffset * 86_400_000);
+        const dateStr = day.toLocaleDateString('en-CA', { timeZone: timezone });
+        const dayStartMs = new Date(`${dateStr}T00:00:00Z`).getTime() - getUTCOffsetMs(timezone, day);
+        const dayPosts = db
           .prepare(
-            `SELECT scheduled_at FROM threads_scheduled_posts
-             WHERE status IN ('pending', 'draft') AND substr(scheduled_at, 1, 10) = ?`
+            `SELECT account_id, scheduled_at, status, source FROM threads_scheduled_posts
+             WHERE scheduled_at >= ? AND scheduled_at < ?`
           )
-          .all(tomorrowStr);
-        times = pickUniqueTimes(
-          needed,
-          tomorrowStr,
-          timezone,
-          windowStart,
-          windowEnd,
-          tomorrowTaken.map((r) => new Date(r.scheduled_at))
-        );
-        rolledToTomorrow = times.length > 0;
+          .all(new Date(dayStartMs).toISOString(), new Date(dayStartMs + 86_400_000).toISOString());
+
+        // targetToday is random, so a repeat run must not top up a day that already has posts
+        if (dayPosts.some((p) => p.source === 'auto' && p.account_id === account.id)) break;
+
+        const takenTimes = dayPosts
+          .filter((p) => p.status === 'pending' || p.status === 'draft')
+          .map((p) => new Date(p.scheduled_at));
+        times = pickUniqueTimes(targetToday, dateStr, timezone, windowStart, windowEnd, takenTimes);
+        if (times.length > 0) break;
       }
 
       if (times.length === 0) {
         stats.skipped++;
         continue;
       }
-
-      if (!rolledToTomorrow) takenTimes.push(...times);
 
       for (const slotTime of times) {
         const hour = Number(
@@ -253,6 +243,35 @@ export async function generateDailyAutoPosts() {
     } catch {
       stats.errors++;
     }
+  }
+
+  // Left unset after an error (e.g. no internet yet at boot) so the next hourly run retries
+  if (stats.errors === 0) {
+    db.prepare(
+      `INSERT INTO system_config (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(LAST_RUN_KEY, runDate, new Date().toISOString());
+  }
+
+  if (stats.generated > 0) {
+    recordActivityLog({
+      status: 'success',
+      category: 'ai',
+      actor: 'cron-autopost',
+      action: `Daily Auto-Posts Generated (${stats.generated})`,
+      message: `Generated ${stats.generated} scheduled/draft auto-post(s) (${stats.skipped} skipped)`,
+      metadata: stats,
+    });
+  }
+  if (stats.errors > 0) {
+    recordActivityLog({
+      status: 'error',
+      category: 'ai',
+      actor: 'cron-autopost',
+      action: `Daily Auto-Post Generation Encountered ${stats.errors} Error(s)`,
+      message: `Generated ${stats.generated}, failed on ${stats.errors} account(s)`,
+      metadata: stats,
+    });
   }
 
   return stats;

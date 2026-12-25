@@ -226,3 +226,30 @@ export async function extractOneViaChrome(payload) {
     clearTimeout(timer);
   }
 }
+
+export function fetchActivityLogs(params = {}) {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== '') {
+      qs.set(k, String(v));
+    }
+  });
+  return apiRequest(`/api/admin/activity-logs?${qs.toString()}`, {
+    headers: adminHeaders(),
+  });
+}
+
+export function recordClientActivityLog(payload) {
+  return apiRequest('/api/admin/activity-logs/client', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function clearActivityLogs(status = 'all') {
+  return apiRequest(`/api/admin/activity-logs?status=${encodeURIComponent(status)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+}
