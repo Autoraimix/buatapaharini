@@ -664,13 +664,13 @@ async function run() {
         res.end('<html><head><title>【11.11 SALE】 QA Redirect Product | Shopee Malaysia</title></head><body><h1>Mall 【11.11 SALE】 QA Redirect Product</h1><div class="nt0EaI"><div class="pyzxvq">RM199.00</div></div><div class="Ocv3B8"><span class="PfWbfd">2.5k+</span> Sold</div><span class="product-rating-overview__rating-score">4.8</span></body></html>');
       }
     });
-    await new Promise((r) => redirectSrv.listen(3098, '127.0.0.1', r));
+    await new Promise((r) => redirectSrv.listen(3096, '127.0.0.1', r));
     const headlessJobPath = path.join(ROOT, 'data', 'qa_headless_job.json');
     const qaHeadlessProfile = path.join(ROOT, 'data', 'qa_chrome_profile');
     fs.writeFileSync(
       headlessJobPath,
       JSON.stringify({
-        urls: ['http://127.0.0.1:3098/short'],
+        urls: ['http://127.0.0.1:3096/short'],
         delaySeconds: 0,
         waitUserSeconds: 0,
         headless: true,
@@ -692,7 +692,7 @@ async function run() {
     fs.writeFileSync(
       headlessJobPath,
       JSON.stringify({
-        urls: ['http://127.0.0.1:3098/verify/captcha'],
+        urls: ['http://127.0.0.1:3096/verify/captcha'],
         delaySeconds: 0,
         waitUserSeconds: 0,
         headless: true,

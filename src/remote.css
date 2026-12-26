@@ -1,0 +1,38 @@
+/* The Raimi's PC look, applied only inside its frame. Unlayered, so it wins over Tailwind's utilities. */
+html.embed {
+  color-scheme: dark;
+  background: transparent;
+  --color-emerald-50: rgb(16 185 129 / 0.14); --color-emerald-100: rgb(16 185 129 / 0.22); --color-emerald-200: rgb(16 185 129 / 0.35);
+  --color-emerald-700: #6ee7b7; --color-emerald-800: #a7f3d0;
+  --color-rose-50: rgb(244 63 94 / 0.14); --color-rose-100: rgb(244 63 94 / 0.22); --color-rose-200: rgb(244 63 94 / 0.35);
+  --color-rose-700: #fda4af; --color-rose-800: #fecdd3;
+  --color-amber-50: rgb(245 158 11 / 0.14); --color-amber-100: rgb(245 158 11 / 0.22); --color-amber-200: rgb(245 158 11 / 0.35);
+  --color-amber-600: #fbbf24; --color-amber-700: #fcd34d; --color-amber-800: #fde68a; --color-amber-900: #fef3c7;
+  --color-sky-50: rgb(14 165 233 / 0.14); --color-sky-100: rgb(14 165 233 / 0.22); --color-sky-200: rgb(14 165 233 / 0.35);
+  --color-sky-600: #7dd3fc; --color-sky-700: #7dd3fc; --color-sky-800: #bae6fd; --color-sky-900: #e0f2fe;
+  --color-purple-50: rgb(168 85 247 / 0.14); --color-purple-100: rgb(168 85 247 / 0.22); --color-purple-600: #d8b4fe; --color-purple-700: #d8b4fe;
+}
+.embed body { background: transparent; color: #f6f4ef; }
+.embed :is(.bg-\[\#F7F3EE\]) { background-color: transparent; }
+
+.embed :is(.bg-white, .bg-white\/95, .bg-white\/90, .bg-white\/80, .bg-white\/70, .hover\:bg-white:hover, .focus\:bg-white:focus) { background-color: rgb(24 23 20 / 0.8); }
+.embed :is(.fixed, .absolute, .sticky):is(.bg-white, .bg-white\/95, .bg-white\/90), .embed .fixed :is(.bg-white, .bg-white\/95) { background-color: #1b1a17; }
+.embed :is(.bg-\[\#FAF7F2\], .bg-\[\#FAF7F2\]\/60, .bg-\[\#F5EFE6\], .bg-\[\#F3EDE4\], .bg-\[\#FFFDF9\]) { background-color: rgb(255 255 255 / 0.08); }
+.embed :is(.bg-\[\#EFE9E0\], .bg-\[\#EAE2D8\], .bg-\[\#E2DBD1\], .bg-\[\#D6CEC3\], .hover\:bg-\[\#FAF7F2\]:hover, .hover\:bg-\[\#EFE9E0\]:hover, .hover\:bg-\[\#F2ECE3\]:hover, .hover\:bg-\[\#F3EDE4\]:hover, .hover\:bg-\[\#E5DDD2\]:hover, .hover\:bg-\[\#E5DDD1\]:hover) { background-color: rgb(255 255 255 / 0.16); }
+.embed :is(.bg-\[\#1E1D1B\], .bg-\[\#1D1C1A\], .hover\:bg-black:hover) { background-color: rgb(255 255 255 / 0.22); }
+.embed .fixed.bg-\[\#1E1D1B\] { background-color: #2a2824; }
+@media (min-width: 48rem) { .embed .md\:bg-white { background-color: rgb(24 23 20 / 0.8); } .embed .md\:border-\[\#EFE9E0\] { border-color: rgb(255 255 255 / 0.14); } }
+.embed :is(.bg-\[\#FFF0E6\], .bg-\[\#FFF9F5\], .bg-\[\#FFF9F4\], .bg-\[\#FFF1EA\], .bg-\[\#FFF0EA\]) { background-color: rgb(245 140 86 / 0.16); }
+.embed :is(.hover\:bg-\[\#FFF0E6\]:hover, .hover\:bg-\[\#FFE4D1\]:hover, .hover\:bg-\[\#ffe4d3\]:hover) { background-color: rgb(245 140 86 / 0.28); }
+.embed :is(.from-\[\#FFF9F4\]) { --tw-gradient-from: rgb(245 140 86 / 0.1); }
+.embed :is(.to-\[\#FFF1E6\]) { --tw-gradient-to: rgb(245 140 86 / 0.2); }
+.embed .hover\:bg-emerald-700:hover { background-color: #047857; }
+.embed .hover\:bg-rose-700:hover { background-color: #be123c; }
+
+.embed :is(.text-\[\#1D1C1A\], .text-\[\#1E1D1B\], .hover\:text-\[\#1D1C1A\]:hover, .text-\[\#4E463F\], .text-\[\#574F48\], .text-\[\#57534E\]) { color: #f6f4ef; }
+.embed :is(.text-\[\#6E655D\], .text-\[\#8C837A\], .text-\[\#78716C\], .text-\[\#786E65\], .text-\[\#A69F98\], .text-\[\#A39A91\], .text-\[\#B5AEA6\], .text-\[\#C8C0B7\]) { color: #b9b6ae; }
+.embed :is(.text-\[\#C85A21\], .text-\[\#E26D32\], .hover\:text-\[\#C85A21\]:hover, .hover\:text-\[\#E26D32\]:hover) { color: #ffa274; }
+.embed ::placeholder { color: #a39f96; }
+.embed :is([class*="border-[#E"], [class*="border-[#F3"], [class*="border-[#F2"], [class*="border-[#D"]) { border-color: rgb(255 255 255 / 0.14); }
+.embed option { background: #1b1a17; color: #f6f4ef; }
+@media (pointer: coarse) { .embed :is(input, select, textarea) { font-size: 16px; } } /* smaller text makes phones zoom in */

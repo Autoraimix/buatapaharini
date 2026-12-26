@@ -721,6 +721,7 @@ export function createActivityLoggerMiddleware() {
     // Exclude recursive log endpoints and UI banner dismiss
     if (
       reqPath.startsWith('/api/admin/activity-logs') ||
+      reqPath.startsWith('/api/relay') ||
       reqPath === '/api/threads/sahabah/dismiss-drip'
     ) {
       return next();

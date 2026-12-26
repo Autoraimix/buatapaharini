@@ -463,3 +463,21 @@ test('video dialog lists draft and published Sahabah stories without promo posts
   assert.equal(json.stories[1].title, 'Tajuk diedit');
   assert.equal(json.stories[1].text, 'Babak satu.\n\nBabak dua.');
 });
+
+test('remote job goes to the waiting PC tab and its result comes back once', async () => {
+  const bad = await api('POST', '/api/relay/jobs', { type: 'BAH_ANYTHING_START', requestId: 'r0' });
+  assert.equal(bad.status, 400);
+  assert.equal((await realFetch(`${BASE}/api/relay/next`)).status, 401);
+
+  const tab = api('GET', '/api/relay/next');
+  await new Promise((r) => realSetTimeout(r, 300)); // the tab must be waiting, or the server opens Chrome
+  const job = { type: 'BAH_GEMINI_STORY_START', requestId: 'r1', payload: { a: 1 } };
+  assert.equal((await api('POST', '/api/relay/jobs', job)).status, 202);
+  assert.deepEqual((await tab).json, job);
+
+  await api('POST', '/api/relay/events', { type: 'BAH_GEMINI_STORY_PROGRESS', requestId: 'r1', message: 'x' });
+  await api('POST', '/api/relay/events', { type: 'BAH_GEMINI_STORY_RESULT', requestId: 'r1', ok: true });
+  const { json } = await api('GET', '/api/relay/jobs/r1?after=1');
+  assert.deepEqual(json.events.map((e) => e.type), ['BAH_GEMINI_STORY_RESULT']);
+  assert.equal((await api('GET', '/api/relay/jobs/missing')).status, 404);
+});

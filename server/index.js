@@ -17,6 +17,7 @@ import { fetchProductMetadata } from './priceFetcher.js';
 import { queryProducts } from './search.js';
 import { createMarketingRouter } from './routes/marketing.js';
 import { createVideoGeneratorRouter } from './routes/videoGenerator.js';
+import { createRelayRouter } from './routes/relay.js';
 import { generateSmartSearchTags, inferCategorySlug, parseTagList } from '../src/utils/autoTags.js';
 import { processThreadsQueue } from './ai/threadsQueue.js';
 import { processReplyQueue } from './ai/threadsReplies.js';
@@ -1918,6 +1919,7 @@ app.delete('/api/admin/activity-logs', requireAdmin, (req, res) => {
   res.json({ ok: true, deleted });
 });
 
+app.use('/api/relay', createRelayRouter({ requireAdmin }));
 app.use('/api', createMarketingRouter({ requireAdmin, uploadsDir: UPLOADS_DIR }));
 app.use('/api/video', createVideoGeneratorRouter({ requireAdmin }));
 
@@ -1951,7 +1953,10 @@ if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
   });
 }
 
-const server = app.listen(PORT, () => {
+// This PC only: phones come in through Raimi's PC, which checks the Tailscale account and PIN.
+// Browsers may resolve localhost to either loopback address.
+app.listen(PORT, '::1').on('error', () => {});
+const server = app.listen(PORT, '127.0.0.1', () => {
   console.log(`BuatApaHarini API running on http://localhost:${PORT}`);
   startTokenRefreshSchedule();
 
