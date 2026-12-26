@@ -109,6 +109,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
   const [showNewModal, setShowNewModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newStory, setNewStory] = useState('');
+  const [stories, setStories] = useState([]);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [showLogs, setShowLogs] = useState(false);
   const [uploadingBgm, setUploadingBgm] = useState(false);
@@ -238,6 +239,15 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
         hydrateEditor(res.project);
         setSyncSummary(null);
       }
+    } catch (err) {
+      onApiError?.(err);
+    }
+  }
+
+  async function openNewModal() {
+    setShowNewModal(true);
+    try {
+      setStories((await apiFetch('/api/video/stories')).stories);
     } catch (err) {
       onApiError?.(err);
     }
@@ -875,7 +885,7 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
 
             <button
               type="button"
-              onClick={() => setShowNewModal(true)}
+              onClick={openNewModal}
               className="inline-flex items-center gap-1.5 rounded-full bg-[#1D1C1A] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-black"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -1987,6 +1997,32 @@ export function AdminVideoGenerator({ onStatusBanner, onApiError }) {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {stories.length > 0 && (
+              <div>
+                <label htmlFor="video-story-pick" className="mb-1 block text-xs font-bold text-[#6E655D]">
+                  Ambil dari Sahabah Stories
+                </label>
+                <select
+                  id="video-story-pick"
+                  defaultValue=""
+                  onChange={(e) => {
+                    const story = stories.find((s) => String(s.id) === e.target.value);
+                    setNewTitle(story.title);
+                    setNewStory(story.text);
+                  }}
+                  className="w-full rounded-xl bg-[#FAF7F2] px-3 py-2 text-xs font-semibold text-[#1D1C1A]"
+                >
+                  <option value="" disabled>
+                    Pilih cerita, teks terus ditampal di bawah
+                  </option>
+                  {stories.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title} {s.isDraft ? '(Draf)' : '(Dah publish)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="mb-1 block text-xs font-bold text-[#6E655D]">Tajuk Episod *</label>
               <input

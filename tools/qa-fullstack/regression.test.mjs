@@ -440,3 +440,26 @@ test('bad input and aborted downloads do not crash the server', async () => {
     fs.rmSync(file, { force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
+
+test('video dialog lists draft and published Sahabah stories without promo posts', async () => {
+  const sdb = new Database(SERVER_DB);
+  const add = (topic, type, draft) =>
+    Number(
+      sdb
+        .prepare('INSERT INTO threads_posts (topic, posts, post_type, is_draft) VALUES (?, ?, ?, ?)')
+        .run(topic, JSON.stringify([{ content: 'Babak satu.' }, { content: 'Try beli dekat sini https://s.shopee.com.my/x' }, 'Babak dua.']), type, draft)
+        .lastInsertRowid
+    );
+  const history = sdb.prepare("INSERT INTO sahabah_story_history (sahabah_name, story_title, draft_id, status, created_at) VALUES ('x', ?, ?, ?, ?)");
+  const draft = add('Tajuk diedit', 'thread', 'true');
+  history.run('Tajuk asal', draft, 'draft', PAST);
+  const published = add('Kisah publish', 'thread', 'false');
+  history.run('Kisah publish', 999999, 'published', PAST);
+  add('Bukan sahabah', 'thread', 'true');
+  sdb.close();
+
+  const { json } = await api('GET', '/api/video/stories');
+  assert.deepEqual(json.stories.map((s) => [s.id, s.isDraft]), [[published, false], [draft, true]]);
+  assert.equal(json.stories[1].title, 'Tajuk diedit');
+  assert.equal(json.stories[1].text, 'Babak satu.\n\nBabak dua.');
+});

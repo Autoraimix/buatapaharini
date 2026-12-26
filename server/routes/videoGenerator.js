@@ -7,6 +7,7 @@ import express from 'express';
 import multer from 'multer';
 import db from '../db.js';
 import { recordActivityLog } from '../activityLog.js';
+import { isPromoSellingPost } from '../ai/sahabahStory.js';
 import {
   buildVideoStoryboardPrompts,
   generateStoryboardViaOpenRouter,
@@ -914,6 +915,30 @@ export function createVideoGeneratorRouter({ requireAdmin }) {
     res.json({
       projects: rows.map(serializeProject),
       importableEpisodes: listImportableDiskEpisodes(),
+    });
+  });
+
+  // Publishing replaces the draft row with a new one, so published stories are matched by title
+  router.get('/stories', requireAdmin, (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT id, topic, posts, is_draft FROM threads_posts
+         WHERE id IN (SELECT draft_id FROM sahabah_story_history)
+            OR (post_type = 'thread' AND topic IN (SELECT story_title FROM sahabah_story_history))
+         ORDER BY id DESC`
+      )
+      .all();
+    res.json({
+      stories: rows.map((r) => ({
+        id: r.id,
+        title: r.topic,
+        isDraft: r.is_draft === 'true',
+        text: JSON.parse(r.posts)
+          .filter((p) => !isPromoSellingPost(p))
+          .map((p) => (typeof p === 'string' ? p : String(p?.content || '')).trim())
+          .filter(Boolean)
+          .join('\n\n'),
+      })),
     });
   });
 
